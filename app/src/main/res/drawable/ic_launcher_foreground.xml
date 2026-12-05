@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="108" android:viewportHeight="108">
+    <!-- green disc -->
+    <path android:fillColor="#FF1ED760"
+        android:pathData="M54,24a30,30 0,1 1,0 60a30,30 0,1 1,0 -60z" />
+    <!-- equalizer bars -->
+    <path android:fillColor="#FF0B0B0B"
+        android:pathData="M39,50h6a2,2 0,0 1,2 2v18a2,2 0,0 1,-2 2h-6a2,2 0,0 1,-2 -2v-18a2,2 0,0 1,2 -2z" />
+    <path android:fillColor="#FF0B0B0B"
+        android:pathData="M63,56h6a2,2 0,0 1,2 2v12a2,2 0,0 1,-2 2h-6a2,2 0,0 1,-2 -2v-12a2,2 0,0 1,2 -2z" />
+    <!-- center drop arrow -->
+    <path android:fillColor="#FF0B0B0B"
+        android:pathData="M51,34h6v22h7l-10,13l-10,-13h7z" />
+    <path android:fillColor="#FF0B0B0B"
+        android:pathData="M46,72h16a2,2 0,0 1,0 4h-16a2,2 0,0 1,0 -4z" />
+</vector>

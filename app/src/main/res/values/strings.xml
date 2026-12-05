@@ -1,0 +1,8 @@
+<resources>
+    <string name="app_name">MediaDrop Music</string>
+    <string name="widget_idle">Tap play to resume</string>
+    <string name="widget_prev">Previous</string>
+    <string name="widget_play">Play or pause</string>
+    <string name="widget_next">Next</string>
+    <string name="widget_description">Now playing, with play, previous and next</string>
+</resources>
