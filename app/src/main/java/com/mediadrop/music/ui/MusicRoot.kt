@@ -129,6 +129,7 @@ private fun MainScaffold(vm: MainViewModel) {
     val albums by vm.albums.collectAsStateWithLifecycle()
     val sleep by vm.sleepTimer.collectAsStateWithLifecycle()
     val normalize by vm.normalize.collectAsStateWithLifecycle()
+    val fewerRepeats by vm.fewerRepeats.collectAsStateWithLifecycle()
     val jobs by vm.jobs.collectAsStateWithLifecycle()
     val stats by vm.stats.collectAsStateWithLifecycle()
     val syncStatus by vm.syncStatus.collectAsStateWithLifecycle()
@@ -228,6 +229,7 @@ private fun MainScaffold(vm: MainViewModel) {
                         likedCount = liked.size, hiddenCount = hidden.count { it in library.tracks },
                         showHidden = showHidden, onShowHidden = vm::setShowHidden,
                         normalize = normalize, onNormalize = vm::setNormalize,
+                        fewerRepeats = fewerRepeats, onFewerRepeats = vm::setFewerRepeats,
                         onExport = {
                             val day = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.ROOT).format(java.util.Date())
                             exportLauncher.launch("mediadrop-music-backup-$day.json")
@@ -240,8 +242,11 @@ private fun MainScaffold(vm: MainViewModel) {
                         onBack = { vm.back() }, contentPadding = pad,
                     )
                     route is Route.Stats -> StatsScreen(
-                        stats = stats, library = library,
+                        stats = stats,
+                        state = vm.wrapped.collectAsStateWithLifecycle().value,
+                        onPeriod = vm::selectStatsPeriod,
                         onPlay = { t -> vm.playSearch(listOf(t), 0) },
+                        onArtist = { name -> if (artists.any { it.id == com.mediadrop.music.data.ARTIST_PREFIX + com.mediadrop.music.data.normalize(name) }) vm.openArtist(name) },
                         onBack = { vm.back() }, contentPadding = pad,
                     )
                     route is Route.WifiSync -> WifiSyncScreen(

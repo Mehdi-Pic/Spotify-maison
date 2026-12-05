@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -32,6 +33,10 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -43,22 +48,28 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.mediadrop.music.data.Library
 import com.mediadrop.music.data.StatsData
 import com.mediadrop.music.data.Track
-import com.mediadrop.music.data.splitArtists
 import com.mediadrop.music.data.Stats
 import com.mediadrop.music.sync.SyncServer
+import com.mediadrop.music.ui.WrappedState
 import com.mediadrop.music.ui.components.CoverImage
 import com.mediadrop.music.ui.theme.Green
 import com.mediadrop.music.ui.theme.Surface2
 import com.mediadrop.music.ui.theme.TextSecondary
 import java.text.DateFormatSymbols
+import java.time.DayOfWeek
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.time.format.TextStyle
 import java.util.Calendar
+import java.util.Locale
 
 private fun hours(ms: Long): String {
     val min = ms / 60_000
     return when {
+        ms in 1 until 60_000 -> "${ms / 1000} s"
         min < 60 -> "$min min"
         min < 600 -> "%d h %02d".format(min / 60, min % 60)
         else -> "${min / 60} h"
@@ -78,55 +89,99 @@ private fun Card(modifier: Modifier = Modifier, content: @Composable () -> Unit)
     Box(modifier.clip(RoundedCornerShape(10.dp)).background(Surface2).padding(14.dp)) { content() }
 }
 
-/** Listening time per month and overall, most played songs and artists. */
+/** "1 play", "3 plays". */
+private fun n(count: Int, word: String) = "$count $word" + if (count == 1) "" else "s"
+
+private val DAY_PARTS = listOf("at night", "in the morning", "in the afternoon", "in the evening")
+
+/** One figure with its caption, as a tile. */
+@Composable
+private fun Fact(value: String, label: String, modifier: Modifier = Modifier) {
+    Card(modifier) {
+        Column {
+            Text(value, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold, maxLines = 1)
+            Text(label, color = TextSecondary, style = MaterialTheme.typography.bodySmall, maxLines = 2)
+        }
+    }
+}
+
+/** Bars of the same width, the tallest value filling the height. */
+@Composable
+private fun Bars(values: List<Long>, labels: List<String>, height: Int = 90) {
+    val max = (values.maxOrNull() ?: 0L).coerceAtLeast(1)
+    Row(Modifier.fillMaxWidth().height(height.dp), verticalAlignment = Alignment.Bottom) {
+        values.forEach { v ->
+            Box(Modifier.weight(1f).fillMaxHeight().padding(horizontal = 1.5.dp), contentAlignment = Alignment.BottomCenter) {
+                Box(
+                    Modifier.fillMaxWidth().fillMaxHeight((v.toFloat() / max).coerceAtLeast(0.02f))
+                        .clip(RoundedCornerShape(topStart = 3.dp, topEnd = 3.dp))
+                        .background(if (v > 0) Green else Color.White.copy(alpha = 0.15f))
+                )
+            }
+        }
+    }
+    Row(Modifier.fillMaxWidth().padding(top = 4.dp)) {
+        labels.forEach { l ->
+            Text(l, modifier = Modifier.weight(1f), textAlign = TextAlign.Center, color = TextSecondary, fontSize = 11.sp, maxLines = 1, softWrap = false, overflow = TextOverflow.Visible)
+        }
+    }
+}
+
+@Composable
+private fun RankRow(rank: Int, title: String, subtitle: String?, value: String, onClick: (() -> Unit)?, cover: (@Composable () -> Unit)? = null) {
+    Row(
+        Modifier.fillMaxWidth().then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier)
+            .padding(horizontal = 16.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text("$rank", color = TextSecondary, modifier = Modifier.width(28.dp))
+        if (cover != null) {
+            cover()
+            Spacer(Modifier.width(12.dp))
+        }
+        Column(Modifier.weight(1f)) {
+            Text(title, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            if (subtitle != null) Text(subtitle, color = TextSecondary, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+        Spacer(Modifier.width(8.dp))
+        Text(value, color = TextSecondary, style = MaterialTheme.typography.bodySmall)
+    }
+}
+
+/**
+ * Listening stats: the totals, then the recap of a period (a year, the last weeks, all time)
+ * computed from the dated listening history.
+ */
 @Composable
 fun StatsScreen(
     stats: StatsData,
-    library: Library,
+    state: WrappedState?,
+    onPeriod: (String) -> Unit,
     onPlay: (Track) -> Unit,
+    onArtist: (String) -> Unit,
     onBack: () -> Unit,
     contentPadding: PaddingValues,
 ) {
-    fun track(key: String): Track? = library.byKey[key]?.firstOrNull()?.let { library.tracks[it] }
     val total = stats.months.values.sum()
     val thisMonth = stats.months[Stats.monthKey(System.currentTimeMillis())] ?: 0L
-    val topSongs = stats.songs.entries.filter { it.value.plays > 0 }
-        .sortedByDescending { it.value.plays }.mapNotNull { e -> track(e.key)?.let { it to e.value.plays } }.take(25)
-    val artistPlays = HashMap<String, Pair<String, Int>>()
-    stats.songs.forEach { (key, s) ->
-        val t = track(key) ?: return@forEach
-        splitArtists(t.artist).forEach { a ->
-            val k = a.lowercase()
-            val cur = artistPlays[k]
-            artistPlays[k] = (cur?.first ?: a) to ((cur?.second ?: 0) + s.plays)
-        }
-    }
-    val topArtists = artistPlays.values.filter { it.second > 0 }.sortedByDescending { it.second }.take(10)
-
     // The last 12 months, oldest first.
     val months = (11 downTo 0).map { back ->
         val c = Calendar.getInstance().apply { add(Calendar.MONTH, -back) }
         val key = Stats.monthKey(c.timeInMillis)
-        DateFormatSymbols.getInstance().shortMonths[c.get(Calendar.MONTH)].take(3) to (stats.months[key] ?: 0L)
+        DateFormatSymbols.getInstance().shortMonths[c.get(Calendar.MONTH)].take(1).uppercase() to (stats.months[key] ?: 0L)
     }
-    val maxMonth = months.maxOf { it.second }.coerceAtLeast(1)
+    val w = state?.wrapped
+    val day = remember(w?.period) {
+        DateTimeFormatter.ofPattern(if (w?.period?.allTime == true) "d MMM yyyy" else "d MMM")
+    }
+    var allSongs by remember(w?.period?.id) { mutableStateOf(false) }
 
     LazyColumn(Modifier.fillMaxSize(), contentPadding = contentPadding) {
         item { TopBar("Listening stats", onBack) }
         item {
             Row(Modifier.padding(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                Card(Modifier.weight(1f)) {
-                    Column {
-                        Text("This month", color = TextSecondary, style = MaterialTheme.typography.bodySmall)
-                        Text(hours(thisMonth), style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
-                    }
-                }
-                Card(Modifier.weight(1f)) {
-                    Column {
-                        Text("All time", color = TextSecondary, style = MaterialTheme.typography.bodySmall)
-                        Text(hours(total), style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
-                    }
-                }
+                Fact(hours(thisMonth), "This month", Modifier.weight(1f))
+                Fact(hours(total), "All time", Modifier.weight(1f))
             }
         }
         item {
@@ -134,65 +189,177 @@ fun StatsScreen(
                 Column {
                     Text("Listening time per month", style = MaterialTheme.typography.titleSmall)
                     Spacer(Modifier.height(12.dp))
-                    Row(Modifier.fillMaxWidth().height(120.dp), verticalAlignment = Alignment.Bottom) {
-                        months.forEach { (_, ms) ->
-                            Box(Modifier.weight(1f).fillMaxHeight().padding(horizontal = 3.dp), contentAlignment = Alignment.BottomCenter) {
-                                Box(
-                                    Modifier.fillMaxWidth().fillMaxHeight((ms.toFloat() / maxMonth).coerceAtLeast(0.02f))
-                                        .clip(RoundedCornerShape(topStart = 3.dp, topEnd = 3.dp))
-                                        .background(if (ms > 0) Green else Color.White.copy(alpha = 0.15f))
-                                )
-                            }
-                        }
-                    }
-                    Row(Modifier.fillMaxWidth().padding(top = 4.dp)) {
-                        months.forEach { (name, _) ->
-                            Text(
-                                name.take(1).uppercase(), modifier = Modifier.weight(1f), textAlign = TextAlign.Center,
-                                color = TextSecondary, fontSize = 11.sp,
+                    Bars(months.map { it.second }, months.map { it.first }, height = 120)
+                }
+            }
+        }
+        if (state == null || w == null) return@LazyColumn
+
+        item { SectionTitle("Your recap") }
+        item {
+            LazyRow(contentPadding = PaddingValues(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                items(state.periods, key = { it.id }) { p ->
+                    val on = p.id == w.period.id
+                    Text(
+                        p.label, color = if (on) Color.Black else Color.White, style = MaterialTheme.typography.bodyMedium,
+                        modifier = Modifier.clip(RoundedCornerShape(20.dp)).background(if (on) Green else Surface2)
+                            .clickable { onPeriod(p.id) }.padding(horizontal = 14.dp, vertical = 8.dp),
+                    )
+                }
+            }
+        }
+        if (w.empty) {
+            item {
+                Text(
+                    "Nothing listened in this period yet. A song counts once you have listened to 30 seconds of it.",
+                    color = TextSecondary, textAlign = TextAlign.Center,
+                    modifier = Modifier.fillMaxWidth().padding(24.dp),
+                )
+            }
+            return@LazyColumn
+        }
+
+        item {
+            Card(Modifier.padding(16.dp).fillMaxWidth()) {
+                Column {
+                    Text("Minutes listened", color = TextSecondary, style = MaterialTheme.typography.bodySmall)
+                    Text("%,d".format(w.totalMs / 60_000), style = MaterialTheme.typography.displayMedium, fontWeight = FontWeight.Bold, color = Green)
+                    Text(
+                        "${hours(w.totalMs)} · ${n(w.plays, "play")} · ${n(w.songs, "song")} · ${n(w.artists, "artist")}",
+                        color = TextSecondary, style = MaterialTheme.typography.bodySmall,
+                    )
+                }
+            }
+        }
+        if (w.activeDays > 0) {
+            item {
+                Row(Modifier.padding(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Fact("${w.activeDays}", "${if (w.activeDays == 1) "day" else "days"} with music · ${hours(w.totalMs / w.activeDays)} a day", Modifier.weight(1f))
+                    Fact("${w.streak}", "${if (w.streak == 1) "day" else "days"} in a row, longest streak", Modifier.weight(1f))
+                }
+            }
+            item {
+                Row(Modifier.padding(horizontal = 16.dp, vertical = 10.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Fact(w.bestDay?.format(day) ?: "–", "biggest day · ${hours(w.bestDayMs)}", Modifier.weight(1f))
+                    if (w.discoveries != null) Fact("${w.discoveries}", "${if (w.discoveries == 1) "song" else "songs"} played for the first time", Modifier.weight(1f))
+                    else Fact("${w.albums}", if (w.albums == 1) "album" else "albums", Modifier.weight(1f))
+                }
+            }
+        }
+
+        w.topSongs.firstOrNull()?.let { s ->
+            item { SectionTitle("Top song") }
+            item {
+                Card(Modifier.padding(horizontal = 16.dp).fillMaxWidth().then(if (s.track != null) Modifier.clickable { onPlay(s.track) } else Modifier)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        CoverImage(s.track?.coverKey, Modifier.size(84.dp), corner = 6.dp, seed = s.track?.path ?: s.key)
+                        Spacer(Modifier.width(14.dp))
+                        Column {
+                            Text(s.title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                            Text(s.artist, color = TextSecondary, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Spacer(Modifier.height(6.dp))
+                            Text("${n(s.plays, "play")} · ${hours(s.ms)}", style = MaterialTheme.typography.bodySmall)
+                            val facts = listOfNotNull(
+                                s.firstDay?.let { "first played ${it.format(day)}" },
+                                s.peakDay?.takeIf { s.peakPlays > 1 }?.let { "${s.peakPlays} times on ${it.format(day)}" },
                             )
+                            if (facts.isNotEmpty()) Text(facts.joinToString(" · "), color = TextSecondary, style = MaterialTheme.typography.bodySmall)
                         }
                     }
                 }
             }
         }
-        if (topSongs.isEmpty()) item {
+
+        if (w.topArtists.isNotEmpty()) {
+            item { SectionTitle("Top artists") }
+            itemsIndexed(w.topArtists.take(10)) { i, a ->
+                RankRow(i + 1, a.name, "${n(a.plays, "play")} · ${n(a.songs, "song")}", hours(a.ms), onClick = { onArtist(a.name) })
+            }
+            if (w.topArtists.size >= 5) item {
+                Text(
+                    "Your five top artists make ${(w.top5Share * 100).toInt()} % of your listening time.",
+                    color = TextSecondary, style = MaterialTheme.typography.bodySmall,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+                )
+            }
+        }
+
+        if (w.topSongs.isNotEmpty()) {
+            item { SectionTitle("Top songs") }
+            val shown = if (allSongs) w.topSongs else w.topSongs.take(10)
+            itemsIndexed(shown, key = { _, s -> s.key }) { i, s ->
+                RankRow(
+                    i + 1, s.title, s.artist, "${s.plays}",
+                    onClick = s.track?.let { t -> { onPlay(t) } },
+                ) { CoverImage(s.track?.coverKey, Modifier.size(44.dp), corner = 4.dp, seed = s.track?.path ?: s.key) }
+            }
+            if (!allSongs && w.topSongs.size > 10) item {
+                Text(
+                    "Show the top ${w.topSongs.size}", color = Green, style = MaterialTheme.typography.bodyMedium,
+                    modifier = Modifier.clickable { allSongs = true }.padding(horizontal = 16.dp, vertical = 10.dp),
+                )
+            }
+        }
+
+        if (w.topAlbums.isNotEmpty()) {
+            item { SectionTitle("Top albums") }
+            itemsIndexed(w.topAlbums.take(5)) { i, a ->
+                RankRow(i + 1, a.name, a.artist, hours(a.ms), onClick = null) {
+                    CoverImage(a.track?.coverKey, Modifier.size(44.dp), corner = 4.dp, seed = a.track?.path ?: a.name)
+                }
+            }
+        }
+
+        if (w.activeDays > 0) {
+            item { SectionTitle("When you listen") }
+            item {
+                Card(Modifier.padding(horizontal = 16.dp).fillMaxWidth()) {
+                    Column {
+                        Text(
+                            w.dayPart?.let { "Mostly ${DAY_PARTS[it]}" } ?: "By hour of the day",
+                            style = MaterialTheme.typography.titleSmall,
+                        )
+                        Spacer(Modifier.height(12.dp))
+                        Bars(w.hours, List(24) { if (it % 6 == 0) "${it}h" else "" })
+                        Spacer(Modifier.height(18.dp))
+                        Text("By day of the week", style = MaterialTheme.typography.titleSmall)
+                        Spacer(Modifier.height(12.dp))
+                        Bars(w.weekdays, DayOfWeek.entries.map { it.getDisplayName(TextStyle.SHORT, Locale.getDefault()) }, height = 70)
+                    }
+                }
+            }
+        }
+
+        if (w.months.size > 1) {
+            item { SectionTitle("Month by month") }
+            items(w.months, key = { it.month.toString() }) { m ->
+                Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        m.month.month.getDisplayName(TextStyle.SHORT, Locale.getDefault()) +
+                                if (w.period.allTime) " ${m.month.year % 100}" else "",
+                        color = TextSecondary, modifier = Modifier.width(64.dp), maxLines = 1,
+                    )
+                    Column(Modifier.weight(1f)) {
+                        Text(m.topArtist ?: "–", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        if (m.topSong != null) Text(m.topSong, color = TextSecondary, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    Text(hours(m.ms), color = TextSecondary, style = MaterialTheme.typography.bodySmall)
+                }
+            }
+        }
+
+        item {
             Text(
-                "Play some music: your most played songs and artists show up here. " +
-                        "A song counts once you have listened to 30 seconds of it.",
-                color = TextSecondary, textAlign = TextAlign.Center,
-                modifier = Modifier.fillMaxWidth().padding(24.dp),
+                "A play counts after 30 seconds of a song; artists and albums are ranked by listening time." +
+                        (w.since?.let {
+                            " Dated history since ${Instant.ofEpochMilli(it).atZone(ZoneId.systemDefault()).toLocalDate().format(DateTimeFormatter.ofPattern("d MMM yyyy"))}: " +
+                                    "what was listened before only shows in All time."
+                        } ?: ""),
+                color = TextSecondary, style = MaterialTheme.typography.bodySmall,
+                modifier = Modifier.padding(16.dp),
             )
         }
-        if (topArtists.isNotEmpty()) {
-            item { SectionTitle("Top artists") }
-            itemsIndexed(topArtists) { i, (name, plays) ->
-                Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Text("${i + 1}", color = TextSecondary, modifier = Modifier.width(28.dp))
-                    Text(name, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    Text("$plays plays", color = TextSecondary, style = MaterialTheme.typography.bodySmall)
-                }
-            }
-        }
-        if (topSongs.isNotEmpty()) {
-            item { SectionTitle("Most played songs") }
-            itemsIndexed(topSongs) { i, (t, plays) ->
-                Row(
-                    Modifier.fillMaxWidth().clickable { onPlay(t) }.padding(horizontal = 16.dp, vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text("${i + 1}", color = TextSecondary, modifier = Modifier.width(28.dp))
-                    CoverImage(t.coverKey, Modifier.size(44.dp), corner = 4.dp, seed = t.path)
-                    Spacer(Modifier.width(12.dp))
-                    Column(Modifier.weight(1f)) {
-                        Text(t.title, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        Text(t.artist, color = TextSecondary, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    }
-                    Text("$plays", color = TextSecondary, style = MaterialTheme.typography.bodySmall)
-                }
-            }
-        }
-        item { Spacer(Modifier.height(16.dp)) }
     }
 }
 

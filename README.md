@@ -21,7 +21,8 @@ Les morceaux viennent d'un dossier du téléphone (par défaut `Music/MediaDrop`
 
 **Écoute**
 - Accueil avec pochettes en mosaïque, écoutés récemment, « Latest songs » (derniers ajouts) et « Most played » (les plus écoutés).
-- Lecture aléatoire, répétition (off / tout / un seul), lecture en arrière-plan avec notification, contrôles sur l'écran verrouillé, boutons des écouteurs et du Bluetooth.
+- Lecture aléatoire façon Spotify « Fewer repeats » : les morceaux d'un même artiste sont répartis sur toute la file, et parmi 10 ordres tirés au hasard l'appli garde celui qui place le plus tard les morceaux écoutés récemment (Réglages → *Fewer repeats in shuffle* ; désactivé : aléatoire pur).
+- Répétition (off / tout / un seul), lecture en arrière-plan avec notification, contrôles sur l'écran verrouillé, boutons des écouteurs et du Bluetooth.
 - **Reprise** : à la réouverture, l'appli revient sur le dernier morceau, au même endroit, avec la même file d'attente.
 - **File d'attente modifiable** : glisser pour réordonner, `×` pour retirer, « Clear » pour vider la suite.
 - **Paroles** synchronisées avec la musique quand elles existent (on touche une ligne pour y aller), gardées sur le téléphone une fois chargées.
@@ -36,7 +37,7 @@ Les morceaux viennent d'un dossier du téléphone (par défaut `Music/MediaDrop`
 - **Recherche** dans les morceaux et les artistes.
 - **Masquer** un morceau : il n'est plus jamais choisi par la lecture ou l'aléatoire, mais reste visible en grisé pour pouvoir le réafficher.
 - **Supprimer** un morceau du téléphone (Android demande confirmation).
-- **Statistiques d'écoute** : morceaux et artistes les plus écoutés, temps d'écoute par mois.
+- **Statistiques d'écoute** : temps d'écoute par mois, et un **récap façon Wrapped** consultable à tout moment (Réglages → Listening stats) pour l'année en cours, les 4 dernières semaines, les 6 derniers mois, chaque année passée ou depuis toujours : minutes écoutées, top morceaux / artistes / albums, jours d'écoute, plus longue série, plus grosse journée, découvertes, heures et jours d'écoute, top du mois. Chaque écoute est datée dans un historique (`history.log`), inclus dans la sauvegarde.
 
 ## Installation
 

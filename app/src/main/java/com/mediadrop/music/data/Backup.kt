@@ -23,6 +23,7 @@ object Backup {
             put("hidden", JSONArray(prefs.hidden.value.mapNotNull(::key)))
             put("playlists", UserPlaylists.encode(playlists.all.value))
             put("stats", Stats.encode(stats.data.value))
+            put("history", JSONArray(stats.historyLines()))
             put("sorts", JSONObject(prefs.sorts.value))
         }
     }
@@ -42,6 +43,7 @@ object Backup {
         val lists = o.optJSONArray("playlists")?.let(UserPlaylists::decode).orEmpty()
         playlists.merge(lists)
         o.optJSONObject("stats")?.let { stats.merge(Stats.decode(it)) }
+        stats.mergeHistory(list("history"))
         o.optJSONObject("sorts")?.let { s -> s.keys().forEach { k -> prefs.setSort(k, s.getString(k)) } }
         return Restored(liked.size, lists.size)
     }

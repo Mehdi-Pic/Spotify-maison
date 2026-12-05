@@ -46,7 +46,12 @@ data class PlayerState(
 )
 
 /** App-side handle on the [PlaybackService] through a MediaController. */
-class PlayerConnection(private val context: Context, private val covers: CoverStore) {
+class PlayerConnection(
+    private val context: Context,
+    private val covers: CoverStore,
+    /** The song a shuffled queue starts with when the user picked none. */
+    private val shuffleStart: (List<Track>) -> Int = { it.indices.random() },
+) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var controller: MediaController? = null
     private val pending = ArrayList<(MediaController) -> Unit>()
@@ -172,7 +177,7 @@ class PlayerConnection(private val context: Context, private val covers: CoverSt
         if (tracks.isEmpty()) return
         withController { c ->
             val items = tracks.map { it.toMediaItem() }
-            val start = if (startIndex < 0) tracks.indices.random() else startIndex.coerceIn(tracks.indices)
+            val start = if (startIndex < 0) shuffleStart(tracks).coerceIn(tracks.indices) else startIndex.coerceIn(tracks.indices)
             // MediaMetadata.equals() ignores extras, so the id goes in a compared field. The
             // subtitle changes every time: it tells the service a new queue follows.
             c.playlistMetadata = MediaMetadata.Builder()

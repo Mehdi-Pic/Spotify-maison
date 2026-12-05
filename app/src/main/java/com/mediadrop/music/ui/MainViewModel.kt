@@ -17,6 +17,7 @@ import com.mediadrop.music.data.LIKED_ID
 import com.mediadrop.music.data.Library
 import com.mediadrop.music.data.Lyrics
 import com.mediadrop.music.data.MOST_PLAYED_ID
+import com.mediadrop.music.data.Period
 import com.mediadrop.music.data.Prefs
 import com.mediadrop.music.data.RECENT_ADDED_ID
 import com.mediadrop.music.data.SongResult
@@ -24,6 +25,7 @@ import com.mediadrop.music.data.Track
 import com.mediadrop.music.data.TrackDeleter
 import com.mediadrop.music.data.USER_PREFIX
 import com.mediadrop.music.data.UserPlaylist
+import com.mediadrop.music.data.Wrapped
 import com.mediadrop.music.data.normalize
 import com.mediadrop.music.data.sameSong
 import com.mediadrop.music.data.splitArtists
@@ -41,12 +43,17 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
+
+/** The stats page: the periods to pick from and the recap of the picked one. */
+data class WrappedState(val periods: List<Period>, val wrapped: Wrapped)
 
 /** How a playlist page orders its songs. */
 enum class SortMode(val label: String) {
@@ -154,8 +161,36 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     val playerState = player.state
     val sleepTimer = music.sleepTimer.state
     val normalize = prefs.normalize
+    val fewerRepeats = prefs.fewerRepeats
     val stats = music.stats.data
     val jobs = music.downloads.jobs
+
+    /** Id of the period the stats page shows; null is the current year. */
+    private val statsPeriod = MutableStateFlow<String?>(null)
+
+    /** Computed from the listening history, only while the stats page is open. */
+    val wrapped: StateFlow<WrappedState?> =
+        combine(music.stats.history, music.stats.open, statsPeriod, repo.library, music.stats.data) { done, open, id, lib, totals ->
+            val events = if (open == null) done else done + open
+            val zone = java.time.ZoneId.systemDefault()
+            val periods = Period.list(events, System.currentTimeMillis(), zone)
+            val period = periods.firstOrNull { it.id == id } ?: periods.first()
+            WrappedState(
+                periods,
+                Wrapped.compute(
+                    events, period, zone,
+                    track = { key -> lib.byKey[key]?.firstOrNull()?.let { lib.tracks[it] } },
+                    base = totals.songs, baseMs = totals.months.values.sum(),
+                ),
+            )
+        }.conflate().flowOn(Dispatchers.Default)
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
+
+    fun selectStatsPeriod(id: String) {
+        statsPeriod.value = id
+    }
+
+    fun openArtist(name: String) = open(Route.PlaylistRoute(ARTIST_PREFIX + normalize(name)))
     val syncStatus = music.syncServer.status
 
     /** Paths of liked songs (every copy). */
@@ -328,6 +363,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun setShowHidden(show: Boolean) = prefs.setShowHidden(show)
 
     fun setNormalize(on: Boolean) = prefs.setNormalize(on)
+    fun setFewerRepeats(on: Boolean) = prefs.setFewerRepeats(on)
 
     fun setSort(id: String, mode: SortMode) = prefs.setSort(id, mode.name)
 

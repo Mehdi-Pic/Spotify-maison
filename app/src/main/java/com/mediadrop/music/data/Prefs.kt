@@ -41,6 +41,10 @@ class Prefs(context: Context) {
     /** Same loudness for every song (see Loudness). */
     val normalize: StateFlow<Boolean> = _normalize.asStateFlow()
 
+    private val _fewerRepeats = MutableStateFlow(sp.getBoolean(KEY_FEWER_REPEATS, true))
+    /** Shuffle spreads artists and plays recently heard songs later (see Shuffle); off: purely random. */
+    val fewerRepeats: StateFlow<Boolean> = _fewerRepeats.asStateFlow()
+
     private val _sorts = MutableStateFlow(readMap(KEY_SORTS))
     /** Sort chosen on each playlist page (playlist id -> SortMode name). */
     val sorts: StateFlow<Map<String, String>> = _sorts.asStateFlow()
@@ -69,6 +73,11 @@ class Prefs(context: Context) {
     fun setShowHidden(show: Boolean) {
         sp.edit().putBoolean(KEY_SHOW_HIDDEN, show).apply()
         _showHidden.value = show
+    }
+
+    fun setFewerRepeats(on: Boolean) {
+        sp.edit().putBoolean(KEY_FEWER_REPEATS, on).apply()
+        _fewerRepeats.value = on
     }
 
     fun setNormalize(on: Boolean) {
@@ -122,6 +131,7 @@ class Prefs(context: Context) {
         private const val KEY_SHOW_HIDDEN = "show_hidden"
         private const val KEY_PENDING_DELETE = "pending_delete"
         private const val KEY_NORMALIZE = "normalize"
+        private const val KEY_FEWER_REPEATS = "fewer_repeats"
         private const val KEY_SORTS = "sorts"
 
         @Suppress("DEPRECATION")

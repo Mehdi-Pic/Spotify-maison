@@ -74,6 +74,8 @@ class PlaybackService : MediaSessionService() {
     private var itemPath: String? = null
     private var itemHeard = 0L
     private var itemCounted = false
+    /** Changes with each item played: one entry of the listening history each. */
+    private var itemSession = 0L
     private var pendingMs = 0L
     private var playingSince = 0L
 
@@ -146,6 +148,7 @@ class PlaybackService : MediaSessionService() {
                 itemPath = mediaItem?.mediaId
                 itemHeard = 0
                 itemCounted = false
+                itemSession++
                 updateVolume()
                 saveQueue()
                 updateWidget()
@@ -315,12 +318,12 @@ class PlaybackService : MediaSessionService() {
 
     // ---- Queue edits -------------------------------------------------------------------------
 
-    /** Shuffle order = current item first, then every other item in random order. */
+    /** Shuffle order = current item first, then every other item shuffled (see [Shuffle]). */
     private fun shuffleFromCurrent(player: ExoPlayer) {
         val n = player.mediaItemCount
         if (n < 2) return
         val cur = player.currentMediaItemIndex.coerceIn(0, n - 1)
-        val order = intArrayOf(cur) + (0 until n).filter { it != cur }.shuffled().toIntArray()
+        val order = app.shuffleOrder((0 until n).map { track(player.getMediaItemAt(it).mediaId) }, cur)
         player.setShuffleOrder(DefaultShuffleOrder(order, Random.nextLong()))
     }
 
@@ -523,7 +526,8 @@ class PlaybackService : MediaSessionService() {
             val ms = pendingMs
             pendingMs = 0
             val key = t.key
-            scope.launch(Dispatchers.IO) { app.stats.record(key, ms, count) }
+            val session = itemSession
+            scope.launch(Dispatchers.IO) { app.stats.record(key, ms, count, session) }
         }
     }
 

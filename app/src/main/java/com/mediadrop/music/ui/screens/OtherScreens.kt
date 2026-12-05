@@ -290,6 +290,8 @@ fun SettingsScreen(
     onShowHidden: (Boolean) -> Unit,
     normalize: Boolean,
     onNormalize: (Boolean) -> Unit,
+    fewerRepeats: Boolean,
+    onFewerRepeats: (Boolean) -> Unit,
     onExport: () -> Unit,
     onImport: () -> Unit,
     onStats: () -> Unit,
@@ -389,7 +391,14 @@ fun SettingsScreen(
                 normalize, onNormalize,
             )
         }
-        item { SettingsLink(Icons.Rounded.BarChart, "Listening stats", "Most played songs and artists, time per month", onStats) }
+        item {
+            SwitchRow(
+                "Fewer repeats in shuffle",
+                "Shuffle keeps songs by the same artist apart and plays the songs you heard recently later. Off: purely random.",
+                fewerRepeats, onFewerRepeats,
+            )
+        }
+        item { SettingsLink(Icons.Rounded.BarChart, "Listening stats", "Your recap by year or period: top songs and artists, time listened", onStats) }
         item { SettingsLink(Icons.Rounded.Wifi, "Sync with PC over Wi-Fi", "Send and receive songs without a cable", onWifiSync) }
         item {
             Column(

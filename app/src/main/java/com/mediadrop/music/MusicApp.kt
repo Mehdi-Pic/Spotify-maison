@@ -9,6 +9,9 @@ import com.mediadrop.music.data.LyricsRepository
 import com.mediadrop.music.data.Marks
 import com.mediadrop.music.data.Prefs
 import com.mediadrop.music.data.Stats
+import com.mediadrop.music.data.Track
+import com.mediadrop.music.playback.Shuffle
+import kotlin.random.Random
 import com.mediadrop.music.data.TrackDeleter
 import com.mediadrop.music.data.UserPlaylists
 import com.mediadrop.music.download.DownloadQueue
@@ -33,12 +36,25 @@ class MusicApp : Application() {
     val stats by lazy { Stats(this) }
     val loudness by lazy { Loudness(this, scope) }
     val sleepTimer by lazy { SleepTimer() }
-    val player by lazy { PlayerConnection(this, covers) }
+    val player by lazy { PlayerConnection(this, covers) { tracks -> shuffleOrder(tracks, null).first() } }
     val deleter by lazy { TrackDeleter(this) }
     val downloader by lazy { Downloader(this) }
     val downloads by lazy { DownloadQueue(this) }
     val lyrics by lazy { LyricsRepository(this) }
     val syncServer by lazy { SyncServer(this) }
+
+    /**
+     * The order a queue of [tracks] plays in with shuffle on, [first] (an index) played first:
+     * the "fewer repeats" order, or a purely random one when that setting is off.
+     */
+    fun shuffleOrder(tracks: List<Track?>, first: Int?): IntArray {
+        if (!prefs.fewerRepeats.value) return Shuffle.plain(tracks.size, first, Random)
+        val songs = stats.data.value.songs
+        return Shuffle.fewerRepeats(
+            tracks.map { t -> Shuffle.Song.of(t, t?.let { songs[it.key]?.lastPlayed } ?: 0L) },
+            first, System.currentTimeMillis(), Random,
+        )
+    }
 
     override fun onCreate() {
         super.onCreate()
