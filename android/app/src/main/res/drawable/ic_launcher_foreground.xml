@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The Windows app's icon: a white drop with a purple note, on the purple background. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="108" android:viewportHeight="108">
+    <path android:fillColor="#FFFFFFFF"
+        android:pathData="M54,24C54,24 34,46 34,62a20,20 0,0 0,40 0C74,46 54,24 54,24z" />
+    <path android:fillColor="#FF6D4FD8"
+        android:pathData="M56,46h4v20h-4z" />
+    <path android:fillColor="#FF6D4FD8"
+        android:pathData="M51,62a6.5,5.5 -20,1 0,0.01 0z" />
+    <path android:fillColor="#FF6D4FD8"
+        android:pathData="M60,46c5,2 9,5 9,10c-2,-3 -5,-4.5 -9,-5z" />
+</vector>
