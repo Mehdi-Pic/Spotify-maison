@@ -101,7 +101,9 @@ La version Windows de l'appli, **MediaDrop Music pour PC** (dossier [`../pc`](..
    - les morceaux supprimés dans l'appli du téléphone partent dans la **corbeille** du PC (jamais supprimés définitivement), et le téléphone oublie ensuite ces suppressions ;
    - les likes, les morceaux masqués, les playlists et les statistiques d'écoute sont fusionnés dans les deux sens : après la synchro, les deux côtés ont les mêmes.
 
-Limites : la fusion ne fait qu'ajouter. Retirer un like ou supprimer une playlist d'un côté ne se répercute pas de l'autre, et une playlist modifiée des deux côtés garde la version du téléphone. Un morceau supprimé sur le PC n'est pas recopié depuis le téléphone, mais il reste sur le téléphone (à supprimer aussi là-bas). Une coupure du Wi-Fi au milieu d'un transfert ne laisse aucun fichier à moitié copié ; il suffit de relancer.
+Le dernier changement gagne, d'un côté ou de l'autre : un like retiré, un morceau réaffiché ou une playlist supprimée se répercutent, et une playlist modifiée des deux côtés garde en entier la version modifiée en dernier. Les likes et playlists d'avant cette version n'ont pas de date : ils restent tant qu'on ne les retire pas. Restaurer un fichier de sauvegarde ne fait toujours qu'ajouter.
+
+Limites : l'ordre des playlists dans la liste reste propre à chaque appareil. Un morceau supprimé sur le PC n'est pas recopié depuis le téléphone, mais il reste sur le téléphone (à supprimer aussi là-bas). Une coupure du Wi-Fi au milieu d'un transfert ne laisse aucun fichier à moitié copié ; il suffit de relancer.
 
 Quand l'écran de synchro Wi-Fi est ouvert, l'appli écoute sur le réseau local (TCP 47680, UDP 47681) et ne répond qu'aux demandes qui portent le code affiché. Elle s'arrête dès qu'on quitte l'écran. Les morceaux supprimés sont aussi notés dans `Android/data/com.mediadrop.music/files/deleted.txt`, lisible par câble USB (adb) pour d'autres outils.
 

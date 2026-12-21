@@ -11,13 +11,15 @@ use mediadrop_core::queue::{Effect, Queue};
 use mediadrop_core::stats::needed_ms;
 use mediadrop_core::storage::{instant, now_ms, write_atomic};
 
-use crate::audio::{Engine, Event};
+use crate::audio::{self, Engine, Event, TrackGain};
 
 #[derive(Debug, Clone)]
 struct Slot {
     token: u64,
     item: u64,
     path: String,
+    /// This track's normalization gain (shared with the output).
+    gain: TrackGain,
 }
 
 /// Listening to hand to the stats (song key, ms heard, counts as a play, session).
@@ -42,6 +44,11 @@ pub struct Player {
     pub volume: f32,
     /// Normalization gain of the current track (1 = unchanged).
     pub norm_gain: f32,
+    /// Seconds two songs overlap (the setting; 0: gapless).
+    pub crossfade_secs: u8,
+    /// Pairs of song keys that follow each other on an album: played in that order they never
+    /// overlap.
+    pub album_follows: HashSet<(String, String)>,
     /// Sleep-timer fade (1 = no fade).
     pub fade: f32,
     pub lib: Arc<Library>,
@@ -97,6 +104,8 @@ impl Player {
             load_pos: 0,
             volume,
             norm_gain: 1.0,
+            crossfade_secs: 0,
+            album_follows: HashSet::new(),
             fade: 1.0,
             lib: Arc::new(Library::empty()),
             error: None,
@@ -125,7 +134,45 @@ impl Player {
     pub fn apply_gain(&self) {
         let v = self.volume.clamp(0.0, 1.0);
         // Perceived loudness: a squared curve feels even across the slider.
-        self.engine.set_gain(v * v * self.norm_gain * self.fade);
+        self.engine.set_gain(v * v * self.fade);
+    }
+
+    /// Normalization gains of the current and the next track (None: not known yet).
+    pub fn set_norms(&mut self, current: Option<f32>, next: Option<f32>) {
+        if let Some(v) = current {
+            self.norm_gain = v;
+        }
+        for (slot, v) in [(&self.loaded, current), (&self.preloaded, next)] {
+            if let (Some(s), Some(v)) = (slot, v) {
+                s.gain.store(v.to_bits(), std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    }
+
+    pub fn set_crossfade(&mut self, secs: u8) {
+        self.crossfade_secs = secs;
+        self.update_preload();
+    }
+
+    /// A track about to be opened, and its slot.
+    fn slot(&mut self, item: u64, path: &str, gain: TrackGain) -> (Slot, audio::Track) {
+        let token = self.token();
+        let dur_ms = self.lib.tracks.get(path).map_or(0, |t| t.duration_ms.max(0) as u64);
+        (Slot { token, item, path: path.to_string(), gain: gain.clone() }, audio::Track { token, path: path.to_string(), dur_ms, gain })
+    }
+
+    /// A gain of its own for a new track: the present level until its loudness is known.
+    fn new_gain(&self) -> TrackGain {
+        TrackGain::new(self.norm_gain.to_bits().into())
+    }
+
+    /// How long the item at `next` overlaps the end of the current one.
+    fn overlap_to(&self, next: usize) -> u64 {
+        let item = &self.queue.items()[next];
+        let same = self.queue.current().map(|c| c.id) == Some(item.id);
+        let (Some(a), Some(b)) = (self.current_track(), self.lib.tracks.get(&item.path)) else { return 0 };
+        let follows = self.album_follows.contains(&(a.key.clone(), b.key.clone()));
+        mediadrop_core::crossfade::overlap_ms(self.crossfade_secs, a.duration_ms, b.duration_ms, follows, same)
     }
 
     pub fn set_volume(&mut self, v: f32) {
@@ -163,9 +210,12 @@ impl Player {
             return;
         };
         let same_item = self.loaded.as_ref().is_some_and(|l| l.item == item.id);
-        let token = self.token();
-        self.engine.load(token, &item.path, pos);
-        self.loaded = Some(Slot { token, item: item.id, path: item.path.clone() });
+        // The same song again (a seek), or the one that was ready: its gain is known.
+        let known = [&self.loaded, &self.preloaded].into_iter().flatten().find(|s| s.item == item.id && s.path == item.path).map(|s| s.gain.clone());
+        let gain = known.unwrap_or_else(|| self.new_gain());
+        let (slot, track) = self.slot(item.id, &item.path, gain);
+        self.engine.load(track, pos);
+        self.loaded = Some(slot);
         self.preloaded = None;
         self.load_pos = pos;
         if !same_item || pos == 0 {
@@ -193,8 +243,9 @@ impl Player {
             None
         } else {
             self.queue.auto_next_index()
-        }
-        .map(|i| self.queue.items()[i].clone());
+        };
+        self.engine.set_overlap(next.map_or(0, |i| self.overlap_to(i)));
+        let next = next.map(|i| self.queue.items()[i].clone());
         match next {
             None => {
                 if self.preloaded.take().is_some() {
@@ -205,9 +256,9 @@ impl Player {
                 if self.preloaded.as_ref().is_some_and(|p| p.item == item.id && p.path == item.path) {
                     return;
                 }
-                let token = self.token();
-                self.engine.preload(Some((token, &item.path)));
-                self.preloaded = Some(Slot { token, item: item.id, path: item.path });
+                let (slot, track) = self.slot(item.id, &item.path, self.new_gain());
+                self.engine.preload(Some(track));
+                self.preloaded = Some(slot);
             }
         }
     }
@@ -377,6 +428,7 @@ impl Player {
                     let cur = self.queue.current().map(|i| i.id);
                     match (e, pre) {
                         (Effect::PlayCurrent | Effect::Restart, Some(p)) if p.token == started && Some(p.item) == cur => {
+                            self.norm_gain = f32::from_bits(p.gain.load(std::sync::atomic::Ordering::Relaxed));
                             self.loaded = Some(p);
                             self.load_pos = 0;
                             self.on_transition();

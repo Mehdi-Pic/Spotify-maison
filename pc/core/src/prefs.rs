@@ -8,7 +8,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::storage::{default_music_root, write_atomic};
+use crate::lww::{self, Marks, Times};
+use crate::storage::{default_music_root, now_ms, write_atomic};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
@@ -18,6 +19,12 @@ pub struct Prefs {
     pub liked: Vec<String>,
     /// Hidden songs (keys): listed (dimmed) but never put in a queue the app builds.
     pub hidden: Vec<String>,
+    /// When songs were liked, un-liked, hidden and shown again (keys -> ms): a sync keeps the
+    /// newest change of the two sides (`lww`). Likes from before these have no time.
+    pub liked_at: Times,
+    pub unliked_at: Times,
+    pub hidden_at: Times,
+    pub unhidden_at: Times,
     /// Whether hidden songs are listed at all.
     pub show_hidden: bool,
     /// Recently played playlist ids, most recent first.
@@ -36,6 +43,12 @@ pub struct Prefs {
     pub ui: UiPrefs,
     /// The phone this PC is paired with (a sync can then be started from the phone).
     pub pairing: Option<crate::sync::pair::Pairing>,
+    /// Closing the window keeps the music playing, with an icon in the notification area.
+    pub keep_playing_on_close: bool,
+    /// Seconds two songs overlap (0: gapless, no overlap).
+    pub crossfade_secs: u8,
+    /// The notification area's "still playing here" message was shown once.
+    pub tray_hint_shown: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -48,11 +61,15 @@ pub struct UiPrefs {
     /// Window position and size (x, y, w, h) in points.
     pub window: Option<[f32; 4]>,
     pub maximized: bool,
+    /// The mini player's position on screen (x, y) in points.
+    pub mini: Option<[f32; 2]>,
+    /// The mini player was showing when the app was closed.
+    pub mini_open: bool,
 }
 
 impl Default for UiPrefs {
     fn default() -> Self {
-        UiPrefs { sidebar_width: 300.0, sidebar_collapsed: false, right_width: 320.0, right_open: true, window: None, maximized: false }
+        UiPrefs { sidebar_width: 300.0, sidebar_collapsed: false, right_width: 320.0, right_open: true, window: None, maximized: false, mini: None, mini_open: false }
     }
 }
 
@@ -62,6 +79,10 @@ impl Default for Prefs {
             root: default_music_root(),
             liked: Vec::new(),
             hidden: Vec::new(),
+            liked_at: Times::new(),
+            unliked_at: Times::new(),
+            hidden_at: Times::new(),
+            unhidden_at: Times::new(),
             show_hidden: true,
             recent: Vec::new(),
             normalize: true,
@@ -72,6 +93,9 @@ impl Default for Prefs {
             ffmpeg_path: String::new(),
             ui: UiPrefs::default(),
             pairing: None,
+            keep_playing_on_close: true,
+            crossfade_secs: 0,
+            tray_hint_shown: false,
         }
     }
 }
@@ -97,12 +121,39 @@ impl Prefs {
         self.root = if trimmed.is_empty() { default_music_root() } else { trimmed.to_string() };
     }
 
+    /// The user's change: what is added and removed is dated.
     pub fn set_liked(&mut self, list: Vec<String>) {
-        self.liked = distinct(list);
+        self.set_liked_marks(lww::change_marks(&self.liked_marks(), &list, now_ms()));
     }
 
+    /// The user's change, like `set_liked`.
     pub fn set_hidden(&mut self, list: Vec<String>) {
-        self.hidden = distinct(list);
+        self.set_hidden_marks(lww::change_marks(&self.hidden_marks(), &list, now_ms()));
+    }
+
+    pub fn liked_marks(&self) -> Marks {
+        marks(&self.liked, &self.liked_at, &self.unliked_at)
+    }
+
+    pub fn hidden_marks(&self) -> Marks {
+        marks(&self.hidden, &self.hidden_at, &self.unhidden_at)
+    }
+
+    pub fn set_liked_marks(&mut self, m: Marks) {
+        (self.liked, self.liked_at, self.unliked_at) = split(m);
+    }
+
+    pub fn set_hidden_marks(&mut self, m: Marks) {
+        (self.hidden, self.hidden_at, self.unhidden_at) = split(m);
+    }
+
+    /// Drops a song from both lists without noting an un-like: its file is gone here, which says
+    /// nothing about the other device's copy.
+    pub fn forget(&mut self, gone: impl Fn(&str) -> bool) {
+        self.liked.retain(|r| !gone(r));
+        self.liked_at.retain(|r, _| !gone(r));
+        self.hidden.retain(|r| !gone(r));
+        self.hidden_at.retain(|r, _| !gone(r));
     }
 
     pub fn set_sort(&mut self, playlist_id: &str, mode: &str) {
@@ -115,6 +166,17 @@ impl Prefs {
         next.truncate(12);
         self.recent = next;
     }
+}
+
+fn marks(list: &[String], at: &Times, off: &Times) -> Marks {
+    Marks { on: list.iter().map(|k| (k.clone(), at.get(k).copied().unwrap_or(0))).collect(), off: off.clone() }
+}
+
+/// The list, its known times, and the removals (songs only: old path entries mean nothing elsewhere).
+fn split(m: Marks) -> (Vec<String>, Times, Times) {
+    let at = m.on.iter().filter(|(_, t)| *t > 0).cloned().collect();
+    let off = m.off.into_iter().filter(|(k, _)| !crate::marks::is_path(k)).collect();
+    (m.on.into_iter().map(|(k, _)| k).collect(), at, off)
 }
 
 pub fn distinct(list: Vec<String>) -> Vec<String> {

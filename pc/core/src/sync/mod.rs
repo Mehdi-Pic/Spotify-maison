@@ -346,11 +346,19 @@ pub struct Added {
     pub hidden: usize,
     pub playlists: usize,
     pub listens: usize,
+    /// Removed because the other side removed them last.
+    pub unliked: usize,
+    pub unhidden: usize,
+    pub playlists_deleted: usize,
 }
 
 impl Added {
     pub fn is_empty(&self) -> bool {
         *self == Added::default()
+    }
+
+    pub fn removed(&self) -> usize {
+        self.unliked + self.unhidden + self.playlists_deleted
     }
 
     pub fn describe(&self) -> String {
@@ -368,7 +376,18 @@ impl Added {
         if self.listens > 0 {
             parts.push(n(self.listens, "listen", "listens"));
         }
-        if parts.is_empty() { "nothing new".into() } else { parts.join(", ") }
+        let gained = if parts.is_empty() { "nothing new".to_string() } else { parts.join(", ") };
+        let mut gone = Vec::new();
+        if self.unliked > 0 {
+            gone.push(n(self.unliked, "like", "likes"));
+        }
+        if self.unhidden > 0 {
+            gone.push(n(self.unhidden, "hidden song shown again", "hidden songs shown again"));
+        }
+        if self.playlists_deleted > 0 {
+            gone.push(n(self.playlists_deleted, "playlist", "playlists"));
+        }
+        if gone.is_empty() { gained } else { format!("{gained} (removed: {})", gone.join(", ")) }
     }
 }
 
@@ -379,6 +398,9 @@ pub fn digest(v: &Value) -> Value {
     };
     let mut lists: Vec<Value> = v["playlists"].as_array().cloned().unwrap_or_default();
     lists.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+    lists.iter_mut().filter_map(Value::as_object_mut).for_each(|p| {
+        p.remove("modified");
+    });
     json!({
         "liked": set("liked"),
         "hidden": set("hidden"),
@@ -392,25 +414,32 @@ pub fn digest(v: &Value) -> Value {
 /// What `after` has that `before` had not.
 pub fn added(before: &Value, after: &Value) -> Added {
     let (b, a) = (digest(before), digest(after));
-    let count = |name: &str| a[name].as_array().map_or(0, Vec::len).saturating_sub(b[name].as_array().map_or(0, Vec::len));
+    // How many `x` holds that `y` does not.
+    let only = |x: &Value, y: &Value, name: &str| {
+        let set = |v: &Value| -> HashSet<String> { v[name].as_array().into_iter().flatten().filter_map(|s| s.as_str().map(str::to_string)).collect() };
+        set(x).difference(&set(y)).count()
+    };
     let ids = |v: &Value| -> HashMap<String, Value> {
         v["playlists"].as_array().into_iter().flatten().filter_map(|p| Some((p["id"].as_str()?.to_string(), p.clone()))).collect()
     };
     let (pb, pa) = (ids(&b), ids(&a));
     Added {
-        liked: count("liked"),
-        hidden: count("hidden"),
+        liked: only(&a, &b, "liked"),
+        hidden: only(&a, &b, "hidden"),
         // New playlists, and playlists whose content changed.
         playlists: pa.iter().filter(|(id, p)| pb.get(*id) != Some(*p)).count(),
-        listens: count("history"),
+        listens: only(&a, &b, "history"),
+        unliked: only(&b, &a, "liked"),
+        unhidden: only(&b, &a, "hidden"),
+        playlists_deleted: pb.keys().filter(|id| !pa.contains_key(*id)).count(),
     }
 }
 
-/// Merges the phone's state into the PC's (the same rules as restoring a backup); returns what
+/// Merges the phone's state into the PC's (`backup::sync`: the newest change wins); returns what
 /// the PC gained and the merged state, to post back.
 pub fn merge_into(phone: &Value, prefs: &mut Prefs, lib: &Library, users: &mut UserPlaylists, stats: &mut Stats) -> Result<(Added, Value), String> {
     let before = backup::export(prefs, lib, users, stats);
-    backup::restore(phone, prefs, users, stats)?;
+    backup::sync(phone, prefs, users, stats)?;
     let after = backup::export(prefs, lib, users, stats);
     Ok((added(&before, &after), after))
 }
@@ -609,7 +638,12 @@ fn steps(client: &Client, root: &Path, work: &Path, plan: &Plan, hooks: &mut dyn
             Ok((gained, merged)) => {
                 client.post_state(&merged)?;
                 r.pc_gained = Some(gained);
-                r.phone_gained = Some(added(&phone, &merged));
+                let mut gained = added(&phone, &merged);
+                if gained.removed() > 0 && phone["version"].as_i64().unwrap_or(1) < 2 {
+                    (gained.unliked, gained.unhidden, gained.playlists_deleted) = (0, 0, 0);
+                    r.state_note = Some("Un-likes and deleted playlists did not reach the phone: update the phone app.".into());
+                }
+                r.phone_gained = Some(gained);
             }
             Err(e) => r.state_note = Some(format!("Likes and playlists not merged: {e}")),
         },

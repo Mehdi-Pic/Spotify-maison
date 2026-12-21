@@ -2,6 +2,10 @@
 
 use super::*;
 
+pub fn songs(n: usize) -> String {
+    format!("{n} {}", if n == 1 { "song" } else { "songs" })
+}
+
 impl App {
     // ---- Marks ---------------------------------------------------------------------------------
 
@@ -13,10 +17,78 @@ impl App {
         self.toast(if was { "Removed from Liked Songs" } else { "Added to Liked Songs" });
     }
 
-    pub fn set_hidden(&mut self, path: &str, hide: bool) {
-        marks::set_hidden(&self.lib, &mut self.prefs, path, hide);
+    /// Likes or unlikes all of them (the ones already so stay as they are).
+    pub fn set_liked(&mut self, paths: &[String], like: bool) {
+        // The last one toggled is the most recent like: from the end, so the page's order stays.
+        let change: Vec<String> = paths.iter().rev().filter(|p| self.d.liked.contains(*p) != like).cloned().collect();
+        for p in &change {
+            if marks::is_liked(&self.lib, &self.prefs, p) != like {
+                marks::toggle_like(&self.lib, &mut self.prefs, p);
+            }
+        }
         self.prefs_changed();
         self.invalidate();
+        let n = songs(change.len());
+        self.toast(if like { format!("{n} added to Liked Songs") } else { format!("{n} removed from Liked Songs") });
+    }
+
+    pub fn set_hidden(&mut self, paths: &[String], hide: bool) {
+        for p in paths {
+            marks::set_hidden(&self.lib, &mut self.prefs, p, hide);
+        }
+        self.prefs_changed();
+        self.invalidate();
+    }
+
+    /// Queues them in the page's order, right after the current song or at the end.
+    pub fn enqueue(&mut self, paths: &[String], next: bool) {
+        let what = if next { "playing next" } else { "added to queue" };
+        self.toast(match paths {
+            [_] => if next { "Playing next" } else { "Added to queue" }.to_string(),
+            _ => format!("{} {what}", songs(paths.len())),
+        });
+        let mut rest = paths;
+        // An empty queue starts with the first of them.
+        if self.player.current_path().is_none()
+            && let Some((first, others)) = paths.split_first()
+        {
+            self.player.enqueue(first, next);
+            rest = others;
+        }
+        if next {
+            rest.iter().rev().for_each(|p| self.player.enqueue(p, true));
+        } else {
+            rest.iter().for_each(|p| self.player.enqueue(p, false));
+        }
+    }
+
+    // ---- Selected rows ---------------------------------------------------------------------------
+
+    pub fn clear_selection(&mut self) {
+        self.selected.clear();
+        self.anchor = None;
+    }
+
+    /// A click on row `path` of `rows`: alone, added / removed (Ctrl), or up to it (Shift).
+    pub fn select(&mut self, rows: &[String], path: &str, ctrl: bool, shift: bool) {
+        let at = |p: &str| rows.iter().position(|r| r == p);
+        if shift
+            && let (Some(a), Some(b)) = (self.anchor.as_deref().and_then(at), at(path))
+        {
+            if !ctrl {
+                self.selected.clear();
+            }
+            self.selected.extend(rows[a.min(b)..=a.max(b)].iter().cloned());
+            return;
+        }
+        if ctrl {
+            if !self.selected.remove(path) {
+                self.selected.insert(path.to_string());
+            }
+        } else {
+            self.selected = HashSet::from([path.to_string()]);
+        }
+        self.anchor = Some(path.to_string());
     }
 
     pub fn set_sort(&mut self, id: &str, mode: SortMode) {
@@ -48,11 +120,13 @@ impl App {
         self.invalidate();
     }
 
-    pub fn remove_from(&mut self, id: &str, path: &str) {
-        let Some(key) = self.track(path).map(|t| t.key.clone()) else { return };
-        self.users.remove(id, &key);
+    pub fn remove_from(&mut self, id: &str, paths: &[String]) {
+        let keys: Vec<String> = paths.iter().filter_map(|p| self.track(p).map(|t| t.key.clone())).collect();
+        for k in &keys {
+            self.users.remove(id, k);
+        }
         let name = self.users.get(id).map(|p| p.name.clone()).unwrap_or_default();
-        self.toast(format!("Removed from {name}"));
+        self.toast(if keys.len() == 1 { format!("Removed from {name}") } else { format!("{} removed from {name}", songs(keys.len())) });
         self.invalidate();
     }
 

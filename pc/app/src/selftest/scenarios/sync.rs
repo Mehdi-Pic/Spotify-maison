@@ -134,7 +134,7 @@ pub(super) fn sync(app: &App) -> Result<Vec<Step>, String> {
     let like = pc_like.clone();
     v.push(check("likes, playlists and stats merged both ways: both sides the same", move |a| {
         let r = finished(a).unwrap();
-        ensure(r.pc_gained == Some(Added { liked: 1, hidden: 0, playlists: 1, listens: 1 }), || format!("PC gained {:?}", r.pc_gained))?;
+        ensure(r.pc_gained == Some(Added { liked: 1, playlists: 1, listens: 1, ..Default::default() }), || format!("PC gained {:?}", r.pc_gained))?;
         ensure(r.phone_gained.is_some_and(|g| g.liked == 1), || format!("phone gained {:?}", r.phone_gained))?;
         ensure(a.users.all.iter().any(|p| p.name == "Phone mix"), || "no Phone mix here".into())?;
         let phone_state = with_phone(|p| p.data.lock().unwrap().export());
@@ -166,6 +166,38 @@ pub(super) fn sync(app: &App) -> Result<Vec<Step>, String> {
     }));
     v.push(Step::Sees(t("Result: This PC gained: nothing new")));
     v.push(shot("second-sync"));
+
+    // Removals carry over: on the phone an un-like and a deleted playlist; here an un-like, clicked.
+    let (sk, like) = (shared_key.clone(), pc_like.clone());
+    v.push(setup("on the phone, its song is un-liked and Phone mix deleted; here, the other song is un-liked", move |a| {
+        with_phone(|p| {
+            let mut d = p.data.lock().unwrap();
+            let left = d.prefs.liked.iter().filter(|k| **k != sk).cloned().collect();
+            d.prefs.set_liked(left);
+            let id = d.users.all[0].id.clone();
+            d.users.delete(&id);
+        });
+        let path = a.lib.by_key(&like)[0].clone();
+        a.set_liked(&[path], false);
+    }));
+    v.push(Step::Click(t("Sync again")));
+    v.push(wait_for("the preview", 10, |a| matches!(a.phone.stage, Stage::Preview { .. })));
+    v.push(Step::Click(t("Start sync")));
+    v.push(wait_for("the third sync finished", 30, |a| finished(a).is_some()));
+    v.push(check("un-likes and the deleted playlist carried over: no like and no playlist left on either side", |a| {
+        let r = finished(a).unwrap();
+        ensure(r.pc_gained == Some(Added { unliked: 1, playlists_deleted: 1, ..Default::default() }), || format!("PC {:?}", r.pc_gained))?;
+        ensure(r.phone_gained == Some(Added { unliked: 1, ..Default::default() }), || format!("phone {:?}", r.phone_gained))?;
+        ensure(a.prefs.liked.is_empty() && a.users.all.is_empty(), || format!("{:?} {:?}", a.prefs.liked, a.users.all))?;
+        with_phone(|p| {
+            let d = p.data.lock().unwrap();
+            ensure(d.prefs.liked.is_empty() && d.users.all.is_empty(), || format!("phone: {:?} {:?}", d.prefs.liked, d.users.all))
+        })
+    }));
+    v.push(Step::Sees(t("Result: This PC gained: nothing new (removed: 1 like, 1 playlist)")));
+    v.push(check("Phone mix has left the sidebar", |_| ensure(crate::ui::probe::find("Phone mix").is_none(), || "still shown".into())));
+    v.push(Step::Wait(secs(1)));
+    v.push(shot("removals"));
 
     // The Wi-Fi drops in the middle of a song: no partial file.
     let (hm, op) = (home.clone(), only_phone.clone());
@@ -399,6 +431,31 @@ pub(super) fn sync_from_phone(app: &App) -> Result<Vec<Step>, String> {
     v.push(Step::Wait(secs(1)));
     v.push(shot("sync-page-result"));
 
+    // The same with no window at all: only the notification-area icon is left.
+    v.push(Step::Click(t("Done")));
+    v.push(setup("close the window, as its × does", |a| {
+        a.open(Route::Home);
+        a.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }));
+    v.push(wait_for("the window is gone", 5, |a| a.window_hidden));
+    let m = music.clone();
+    v.push(setup("another new song on this PC; the phone's button", move |_| {
+        std::fs::copy(m.join("Rock").join("Added on the PC.mp3"), m.join("Rock").join("Added while hidden.mp3")).unwrap();
+        assert!(with_phone(|p| p.request_sync()));
+    }));
+    v.push(wait_for("the PC syncs by itself, still hidden", 20, |a| a.phone.unattended && finished(a).is_some() && a.window_hidden));
+    let hm = home.clone();
+    v.push(check("the song reached the phone, and no window opened", move |a| {
+        let r = finished(a).unwrap();
+        ensure(r.error.is_none() && r.sent == vec!["Rock/Added while hidden.mp3".to_string()], || format!("{r:?}"))?;
+        ensure(hm.join("Music").join("Rock").join("Added while hidden.mp3").exists(), || "not on the phone".into())?;
+        let shown: Vec<_> = crate::tray::visible_windows().into_iter().filter(|t| !t.is_empty()).collect();
+        ensure(shown.is_empty(), || format!("{shown:?}"))
+    }));
+    v.push(setup("icon menu: Open", |_| crate::tray::post_command(crate::tray::Cmd::Open)));
+    v.push(wait_for("the window is back", 5, |a| !a.window_hidden));
+    v.push(setup("the Sync page", |a| a.open(Route::Sync)));
+
     // The same request again starts nothing; after Forget, new requests start nothing either.
     v.push(Step::Click(t("Done")));
     v.push(setup("Settings → Forget", |a| a.open(Route::Settings)));
@@ -566,7 +623,7 @@ pub(super) fn sync_from_phone_real_live(app: &App) -> Result<Vec<Step>, String> 
         // The merge, on copies of this PC's data.
         let here = mediadrop_core::backup::export(&a.prefs, &a.lib, &a.users, &a.stats);
         let (mut prefs, mut users, mut stats) = (mediadrop_core::prefs::Prefs::default(), mediadrop_core::playlists::UserPlaylists::in_memory(), mediadrop_core::stats::Stats::in_memory());
-        mediadrop_core::backup::restore(&here, &mut prefs, &mut users, &mut stats)?;
+        mediadrop_core::backup::sync(&here, &mut prefs, &mut users, &mut stats)?;
         let (pc_gains, merged) = sync::merge_into(&phone, &mut prefs, &a.lib, &mut users, &mut stats)?;
         let phone_gains = sync::added(&phone, &merged);
         println!("    dry merge: this PC (copy) would gain {}, the phone would gain {}", pc_gains.describe(), phone_gains.describe());

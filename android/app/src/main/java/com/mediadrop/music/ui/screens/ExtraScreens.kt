@@ -451,7 +451,7 @@ fun WifiSyncScreen(
                                 "• Songs only on the PC are sent to the phone.\n" +
                                 "• Songs downloaded on the phone are copied to the PC.\n" +
                                 "• Songs deleted in the app go to the PC's recycle bin.\n" +
-                                "• Likes, playlists and listening stats are merged both ways.",
+                                "• Likes, playlists and listening stats are merged both ways. The last change wins: an un-like or a deleted playlist carries over too, and a playlist changed on both sides keeps its latest version.",
                         color = TextSecondary, style = MaterialTheme.typography.bodySmall,
                     )
                 }

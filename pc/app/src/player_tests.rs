@@ -136,3 +136,71 @@ fn media_keys_drive_the_player() {
     crate::media::apply(&mut p, E::Raise); // not ours: nothing happens
     assert_eq!(Some(paths[0].as_str()), p.current_path());
 }
+
+/// What the output reports when the next song takes over (here: at the start of the overlap).
+fn advance(p: &mut Player) {
+    let (ended, started) = (p.loaded.as_ref().unwrap().token, p.preloaded.as_ref().unwrap().token);
+    p.engine.push_event(Event::Advanced { ended, started });
+    p.poll();
+}
+
+#[test]
+fn crossfade_overlap_follows_the_queue() {
+    let (_dir, mut p, paths) = player();
+    p.play_paths(&paths, 0, "x", None, &HashSet::new());
+    assert_eq!(0, p.engine.overlap(), "off by default: gapless");
+    p.set_crossfade(8);
+    assert_eq!(8_000, p.engine.overlap());
+    p.set_sleep(Some(Sleep::EndOfSong));
+    assert_eq!(0, p.engine.overlap(), "the last song before sleeping plays whole");
+    p.set_sleep(None);
+    assert_eq!(8_000, p.engine.overlap());
+    p.cycle_repeat();
+    p.cycle_repeat();
+    assert_eq!((mediadrop_core::queue::Repeat::One, 0), (p.queue.repeat, p.engine.overlap()), "a song on repeat");
+    p.cycle_repeat();
+
+    // One then Two on their album; Two then Three are not neighbours there.
+    let key = |i: usize| p.lib.tracks[&paths[i]].key.clone();
+    p.album_follows = HashSet::from([(key(0), key(1))]);
+    p.set_crossfade(8);
+    assert_eq!(0, p.engine.overlap(), "album in order");
+    p.next();
+    assert_eq!(8_000, p.engine.overlap());
+    p.next();
+    assert_eq!(0, p.engine.overlap(), "nothing after the last song");
+}
+
+#[test]
+fn each_song_keeps_its_gain_when_the_next_one_takes_over() {
+    let (_dir, mut p, paths) = player();
+    p.play_paths(&paths, 0, "x", None, &HashSet::new());
+    p.set_crossfade(8);
+    p.set_norms(Some(0.5), Some(0.25));
+    let out = p.loaded.as_ref().unwrap().gain.clone();
+    let of = |g: &TrackGain| f32::from_bits(g.load(std::sync::atomic::Ordering::Relaxed));
+    advance(&mut p);
+    assert_eq!(Some(paths[1].as_str()), p.current_path());
+    assert_eq!((0.25, 0.25), (p.norm_gain, of(&p.loaded.as_ref().unwrap().gain)));
+    p.set_norms(Some(0.3), Some(0.9));
+    assert_eq!(0.5, of(&out), "the song fading out is not touched");
+}
+
+#[test]
+fn an_overlap_is_never_counted_twice() {
+    let (_dir, mut p, paths) = player();
+    p.play_paths(&paths, 0, "x", None, &HashSet::new());
+    p.set_crossfade(12);
+    p.hear(188_000); // to the start of the overlap
+    let t0 = instant();
+    advance(&mut p);
+    std::thread::sleep(std::time::Duration::from_millis(120));
+    p.set_playing(false);
+    let wall = instant().saturating_duration_since(t0).as_millis() as i64;
+    let r = p.take_records();
+    let ms = |i: usize| r.iter().filter(|r| r.key == p.lib.tracks[&paths[i]].key).map(|r| r.ms).sum::<i64>();
+    let plays = |i: usize| r.iter().filter(|r| r.key == p.lib.tracks[&paths[i]].key && r.counted).count();
+    assert!((188_000..188_100).contains(&ms(0)), "{}", ms(0));
+    assert!(ms(1) >= 100 && ms(1) <= wall, "{} of {wall}", ms(1));
+    assert_eq!((1, 0), (plays(0), plays(1)));
+}

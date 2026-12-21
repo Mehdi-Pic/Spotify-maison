@@ -47,6 +47,14 @@ pub fn button(ui: &mut Ui, text: impl Into<WidgetText>) -> Response {
     resp
 }
 
+/// `ui.label`, recorded under its text.
+pub fn text(ui: &mut Ui, text: egui::RichText) -> Response {
+    let name = text.text().to_string();
+    let resp = ui.label(text);
+    record(ui, &name, resp.rect);
+    resp
+}
+
 /// `ui.selectable_label`, recorded under its text.
 pub fn selectable(ui: &mut Ui, selected: bool, text: &str) -> Response {
     let resp = ui.selectable_label(selected, text);

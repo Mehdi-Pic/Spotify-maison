@@ -2,6 +2,7 @@ package com.mediadrop.music.data
 
 import android.content.Context
 import android.os.Environment
+import com.mediadrop.music.sync.StateMerge
 import com.mediadrop.music.sync.SyncAuth
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -58,17 +59,70 @@ class Prefs(context: Context) {
         _root.value = clean
     }
 
+    // When songs were liked, un-liked, hidden and shown again (keys -> ms): a sync keeps the
+    // newest change of the two sides (StateMerge). Likes from before these have no time.
+    private var likedAt = readTimes(KEY_LIKED_AT)
+    private var unlikedAt = readTimes(KEY_UNLIKED_AT)
+    private var hiddenAt = readTimes(KEY_HIDDEN_AT)
+    private var unhiddenAt = readTimes(KEY_UNHIDDEN_AT)
+
+    val likedMarks: StateMerge.Marks
+        @Synchronized get() = StateMerge.Marks(_liked.value.associateWith { likedAt[it] ?: 0L }, unlikedAt)
+
+    val hiddenMarks: StateMerge.Marks
+        @Synchronized get() = StateMerge.Marks(_hidden.value.associateWith { hiddenAt[it] ?: 0L }, unhiddenAt)
+
+    /** The user's change: what is added and removed is dated. */
+    @Synchronized
     fun setLiked(list: List<String>) {
-        val clean = list.distinct()
-        if (clean == _liked.value) return
-        _liked.value = clean
-        writeList(KEY_LIKED, clean)
+        if (list.distinct() != _liked.value) setLikedMarks(StateMerge.changeMarks(likedMarks, list, System.currentTimeMillis()))
     }
 
+    /** The user's change, like [setLiked]. */
+    @Synchronized
     fun setHiddenRefs(set: Set<String>) {
-        if (set == _hidden.value) return
-        _hidden.value = set
-        writeList(KEY_HIDDEN, set.toList())
+        if (set != _hidden.value) setHiddenMarks(StateMerge.changeMarks(hiddenMarks, set, System.currentTimeMillis()))
+    }
+
+    @Synchronized
+    fun setLikedMarks(m: StateMerge.Marks) {
+        likedAt = m.on.filterValues { it > 0 }
+        unlikedAt = m.off.filterKeys { !it.startsWith("/") }
+        sp.edit().putString(KEY_LIKED, JSONArray(m.on.keys.toList()).toString())
+            .putString(KEY_LIKED_AT, JSONObject(likedAt).toString()).putString(KEY_UNLIKED_AT, JSONObject(unlikedAt).toString()).apply()
+        _liked.value = m.on.keys.toList()
+    }
+
+    @Synchronized
+    fun setHiddenMarks(m: StateMerge.Marks) {
+        hiddenAt = m.on.filterValues { it > 0 }
+        unhiddenAt = m.off.filterKeys { !it.startsWith("/") }
+        sp.edit().putString(KEY_HIDDEN, JSONArray(m.on.keys.toList()).toString())
+            .putString(KEY_HIDDEN_AT, JSONObject(hiddenAt).toString()).putString(KEY_UNHIDDEN_AT, JSONObject(unhiddenAt).toString()).apply()
+        _hidden.value = LinkedHashSet(m.on.keys)
+    }
+
+    /** Old path entries renamed to song keys: not a change by the user, no time. */
+    @Synchronized
+    fun rekey(conv: (String) -> String) {
+        val l = likedMarks
+        val h = hiddenMarks
+        val liked = StateMerge.Marks(l.on.keys.map(conv).distinct().associateWith { l.on[it] ?: 0L }, l.off)
+        val hidden = StateMerge.Marks(h.on.keys.map(conv).distinct().associateWith { h.on[it] ?: 0L }, h.off)
+        if (liked != l) setLikedMarks(liked)
+        if (hidden != h) setHiddenMarks(hidden)
+    }
+
+    /**
+     * Drops a song from both lists without noting an un-like: its file is gone here, which says
+     * nothing about the other device's copy.
+     */
+    @Synchronized
+    fun forget(refs: Set<String>) {
+        val l = likedMarks
+        val h = hiddenMarks
+        if (l.on.keys.any { it in refs }) setLikedMarks(l.copy(on = l.on - refs))
+        if (h.on.keys.any { it in refs }) setHiddenMarks(h.copy(on = h.on - refs))
     }
 
     fun setShowHidden(show: Boolean) {
@@ -145,9 +199,20 @@ class Prefs(context: Context) {
         emptyMap()
     }
 
+    private fun readTimes(key: String): Map<String, Long> = try {
+        val o = JSONObject(sp.getString(key, "{}")!!)
+        o.keys().asSequence().associateWith { o.getLong(it) }
+    } catch (_: Exception) {
+        emptyMap()
+    }
+
     companion object {
         private const val KEY_ROOT = "root"
         private const val KEY_LIKED = "liked"
+        private const val KEY_LIKED_AT = "liked_at"
+        private const val KEY_UNLIKED_AT = "unliked_at"
+        private const val KEY_HIDDEN_AT = "hidden_at"
+        private const val KEY_UNHIDDEN_AT = "unhidden_at"
         private const val KEY_RECENT = "recent"
         private const val KEY_HIDDEN = "hidden"
         private const val KEY_SHOW_HIDDEN = "show_hidden"

@@ -8,6 +8,7 @@ mod app;
 mod audio;
 mod covers;
 mod downloads;
+mod fixmeta;
 mod icons;
 mod loudness;
 mod lyrics;
@@ -17,6 +18,7 @@ mod player;
 mod selftest;
 mod theme;
 mod tools;
+mod tray;
 mod ui;
 
 struct MusicApp {
@@ -38,6 +40,7 @@ impl eframe::App for MusicApp {
     }
 
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.app.tick_window(ctx);
         self.app.tick();
         if let Some(m) = &mut self.media {
             m.update(&mut self.app);
@@ -56,6 +59,7 @@ impl eframe::App for MusicApp {
         self.app.track_window();
         ui::probe::begin_frame();
         self.app.ui(ui);
+        self.app.mini_viewport(ui.ctx());
         tools::timing_textures(ui.ctx(), &mut self.tex_logged);
         if self.frames < 2 {
             self.frames += 1;
@@ -145,6 +149,11 @@ fn main() {
         None => None,
     };
     let testing = runner.is_some();
+    // One app per data folder: a second launch shows the first one's window and ends.
+    let instance = tray::instance_name(&mediadrop_core::storage::data_dir());
+    if !tray::claim(&instance) {
+        return;
+    }
     let prefs = mediadrop_core::prefs::Prefs::load(&mediadrop_core::storage::data_dir());
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("MediaDrop Music")
@@ -185,7 +194,14 @@ fn main() {
         Box::new(move |cc| {
             theme::fonts(&cc.egui_ctx);
             theme::setup(&cc.egui_ctx);
-            Ok(Box::new(MusicApp { app: app::App::new(cc.egui_ctx.clone()), media: None, media_tried: false, frames: 0, tex_logged: 0, selftest: runner }))
+            let mut app = app::App::new(cc.egui_ctx.clone());
+            // The self-tests keep the user's notification area as it is (the hidden window that
+            // receives the menu's commands is there all the same).
+            app.tray = Some(tray::Tray::start(&instance, cc.egui_ctx.clone(), runner.as_ref().is_none_or(|r| r.wants_icon())));
+            if app.prefs.ui.mini_open && !testing {
+                app.open_mini(&cc.egui_ctx);
+            }
+            Ok(Box::new(MusicApp { app, media: None, media_tried: false, frames: 0, tex_logged: 0, selftest: runner }))
         }),
     );
     if let Err(e) = result {

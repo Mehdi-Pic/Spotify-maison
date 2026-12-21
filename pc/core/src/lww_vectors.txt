@@ -1,0 +1,165 @@
+# "The newest change wins": cases read by both apps' tests (pc/core/src/lww.rs and
+# android/.../StateMergeTest.kt), so the PC and the phone always decide alike.
+#
+# marks (likes, hidden songs):  <key>=<time> ... | <removed key>=<time> ...
+# lists (playlists):            <id>@<modified>:<name>:<key>,<key> ... | <deleted id>=<time> ...
+# Time 0: not known (saved by an app from before the times).
+# ops: merge  a sync, "there" is the other side       (now unused)
+#      change the user's edit, "there" is the new list (its times are ignored)
+#      restore a backup file, "there" is the file
+#      shift  "here" moved by "now" milliseconds
+
+case: first sync, no times: both kept
+kind: marks
+op: merge
+here: a=0 b=0 |
+there: b=0 c=0 |
+want: a=0 b=0 c=0 |
+
+case: un-liked there after the like here
+kind: marks
+op: merge
+here: a=10 b=5 |
+there: b=5 | a=20
+want: b=5 | a=20
+
+case: liked again here after the un-like there
+kind: marks
+op: merge
+here: a=30 |
+there: | a=20
+want: a=30 |
+
+case: a like from before the times loses to a real un-like
+kind: marks
+op: merge
+here: a=0 b=0 |
+there: b=0 | a=20
+want: b=0 | a=20
+
+case: same moment: the like stays
+kind: marks
+op: merge
+here: a=20 |
+there: | a=20
+want: a=20 |
+
+case: an empty list without removals (a new phone) removes nothing
+kind: marks
+op: merge
+here: |
+there: a=10 b=0 | c=5
+want: a=10 b=0 | c=5
+
+case: the latest times are kept, latest like first
+kind: marks
+op: merge
+here: a=10 b=40 z=0 | x=5 y=9
+there: c=50 a=30 | x=7 y=8
+want: c=50 b=40 a=30 z=0 | x=7 y=9
+
+case: like and un-like are dated
+kind: marks
+op: change
+now: 100
+here: a=10 b=0 | c=50
+there: c=0 a=0
+want: c=100 a=10 | b=100
+
+case: a clock set back never makes a change older than what it changes
+kind: marks
+op: change
+now: 100
+here: a=500 | b=600
+there: b=0
+want: b=601 | a=501
+
+case: no change, no new time
+kind: marks
+op: change
+now: 100
+here: a=10 b=0 | c=50
+there: a=0 b=0
+want: a=10 b=0 | c=50
+
+case: restoring a backup adds, whatever was removed in it
+kind: marks
+op: restore
+now: 100
+here: a=10 b=0 |
+there: b=0 c=7 d=0 | a=90
+want: a=10 b=0 c=7 d=0 |
+
+case: restoring brings back what was removed here, as of now
+kind: marks
+op: restore
+now: 100
+here: | a=50 b=60
+there: a=10
+want: a=100 | b=60
+
+case: unknown times stay unknown
+kind: marks
+op: shift
+now: -10
+here: a=0 b=50 c=3 | d=20
+there: |
+want: a=0 b=40 c=1 | d=10
+
+case: the playlist changed last wins whole, on either side
+kind: lists
+op: merge
+here: p@10:Old:a,b q@40:Mine:c |
+there: p@20:New:b q@30:Theirs:d r@5:Other: |
+want: p@20:New:b q@40:Mine:c r@5:Other: |
+
+case: no times on either side: the other side's version
+kind: lists
+op: merge
+here: p@0:Road:a |
+there: p@0:Road:a,b |
+want: p@0:Road:a,b |
+
+case: a dated change beats an undated version
+kind: lists
+op: merge
+here: p@10:Road:a |
+there: p@0:Road:a,b |
+want: p@10:Road:a |
+
+case: deleted there
+kind: lists
+op: merge
+here: p@10:Road:a q@0:Old: s@1:Stays: |
+there: | p@20 q@20
+want: s@1:Stays: | p@20 q@20
+
+case: changed here after it was deleted there: it stays
+kind: lists
+op: merge
+here: p@30:Road:a |
+there: | p@20
+want: p@30:Road:a |
+
+case: a new phone deletes nothing
+kind: lists
+op: merge
+here: p@0:Road:a q@9:Mix: |
+there: |
+want: p@0:Road:a q@9:Mix: |
+
+case: rename, reorder, create and delete are dated
+kind: lists
+op: change
+now: 100
+here: p@10:Road:a q@20:Mix:a,b r@30:Same:c s@200:Gone: | t@5
+there: p@0:Trip:a q@0:Mix:b,a r@0:Same:c n@0:New:
+want: p@100:Trip:a q@100:Mix:b,a r@30:Same:c n@100:New: | s@201 t@5
+
+case: restoring a backup puts its version back, as of now
+kind: lists
+op: restore
+now: 100
+here: p@50:Road:a,b q@60:Mix:c | r@70 s@80
+there: p@10:Road:a q@20:Mix:c r@30:Back: n@40:New:d | q@90
+want: p@100:Road:a q@60:Mix:c r@100:Back: n@40:New:d | s@80

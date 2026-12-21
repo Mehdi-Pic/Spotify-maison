@@ -46,8 +46,7 @@ class Marks(private val prefs: Prefs, private val repo: LibraryRepository, scope
     private fun migrate(lib: Library) {
         if (lib.tracks.isEmpty()) return
         fun conv(ref: String) = if (isPath(ref)) lib.tracks[ref]?.key ?: ref else ref
-        prefs.setLiked(prefs.liked.value.map(::conv))
-        prefs.setHiddenRefs(prefs.hidden.value.mapTo(LinkedHashSet(), ::conv))
+        prefs.rekey(::conv)
     }
 
     fun toggleLike(path: String) {
@@ -71,7 +70,6 @@ class Marks(private val prefs: Prefs, private val repo: LibraryRepository, scope
     fun forget(path: String, key: String) {
         val lib = repo.library.value
         if (lib.byKey[key].orEmpty().any { it != path }) return
-        prefs.setLiked(prefs.liked.value.filter { it != key && it != path })
-        prefs.setHiddenRefs(prefs.hidden.value - key - path)
+        prefs.forget(setOf(key, path))
     }
 }

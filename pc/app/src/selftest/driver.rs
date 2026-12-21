@@ -56,6 +56,9 @@ pub fn drive(which: &[String]) -> i32 {
             "sync" => prepare_sync(&data),
             "sync-send" => prepare_sync_send(&data),
             "sync-from-phone" => prepare_sync(&data),
+            "fix-metadata" => prepare_fix(&data),
+            "multi-select" => prepare_select(&data),
+            "crossfade" | "crossfade-live" => prepare_tones(&data),
             "empty" => prepare_empty(&data),
             "download-real-live" => prepare_real_download(&data),
             "sync-from-phone-real-live" => prepare_full_copy(&real, &data),
@@ -216,6 +219,82 @@ fn prepare_full_copy(real: &Path, data: &Path) -> Result<(), String> {
     prefs.root = mediadrop_core::storage::default_music_root();
     prefs.volume = 0.0;
     prefs.pairing = None;
+    prefs.save(data).map_err(|e| e.to_string())
+}
+
+/// The fix-metadata scenario: three copied songs in "Rock" of a music folder of its own, tagged
+/// like the downloader does (a 16:9 video thumbnail as cover, no album): "Roxanne (Official
+/// Video)" by The Police, "Halo" by Beyoncé with an album name already, and one MusicBrainz knows
+/// nothing about.
+fn prepare_fix(data: &Path) -> Result<(), String> {
+    let mp3 = smallest_mp3(3)?;
+    let rock = data.join("music").join("Rock");
+    std::fs::create_dir_all(&rock).map_err(|e| e.to_string())?;
+    let mut thumb = Vec::new();
+    image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(64, 36, image::Rgb([40, 40, 40])))
+        .write_to(&mut std::io::Cursor::new(&mut thumb), image::ImageFormat::Jpeg)
+        .map_err(|e| e.to_string())?;
+    let songs = [("Roxanne (Official Video).mp3", "Roxanne (Official Video)", "The Police", ""), ("Halo.mp3", "Halo", "Beyoncé", "My Album"), ("Mystery.mp3", "Mystery Song", "Nobody Known", "")];
+    for (i, (file, title, artist, album)) in songs.iter().enumerate() {
+        let bytes = std::fs::read(&mp3[i].1).map_err(|e| e.to_string())?;
+        let out = mediadrop_core::download::id3::retag(&bytes, title, artist, album, Some(&thumb));
+        std::fs::write(rock.join(file), out).map_err(|e| e.to_string())?;
+        let t = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000 + i as u64 * 86_400);
+        std::fs::File::options().write(true).open(rock.join(file)).and_then(|f| f.set_modified(t)).map_err(|e| e.to_string())?;
+    }
+    let _ = std::fs::remove_file(data.join("library.json"));
+    let mut prefs = mediadrop_core::prefs::Prefs::load(data);
+    prefs.root = data.join("music").to_string_lossy().into_owned();
+    prefs.liked.clear();
+    prefs.save(data).map_err(|e| e.to_string())
+}
+
+/// The crossfade scenarios: three made-up steady tones of 14 s, in their own music folder.
+fn prepare_tones(data: &Path) -> Result<(), String> {
+    let dir = data.join("music").join("Tones");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    for (name, hz, level) in [("A", 440.0, 0.8f32), ("B", 587.0, 0.5), ("C", 698.0, 0.6)] {
+        const RATE: u32 = 44_100;
+        let mut pcm = Vec::new();
+        for i in 0..RATE * 14 {
+            let s = (i as f32 / RATE as f32 * hz * std::f32::consts::TAU).sin() * level * 32_767.0;
+            pcm.extend((s as i16).to_le_bytes().repeat(2));
+        }
+        let mut wav = b"RIFF".to_vec();
+        wav.extend((36 + pcm.len() as u32).to_le_bytes());
+        wav.extend(b"WAVEfmt \x10\0\0\0\x01\0\x02\0");
+        wav.extend(RATE.to_le_bytes());
+        wav.extend((RATE * 4).to_le_bytes());
+        wav.extend(b"\x04\0\x10\0data");
+        wav.extend((pcm.len() as u32).to_le_bytes());
+        wav.extend(pcm);
+        std::fs::write(dir.join(format!("Tester - Tone {name}.wav")), wav).map_err(|e| e.to_string())?;
+    }
+    for f in ["library.json", "queue.json", "stats.json", "history.log", "history.open"] {
+        let _ = std::fs::remove_file(data.join(f));
+    }
+    let mut prefs = mediadrop_core::prefs::Prefs::load(data);
+    prefs.root = data.join("music").to_string_lossy().into_owned();
+    prefs.liked.clear();
+    prefs.hidden.clear();
+    prefs.save(data).map_err(|e| e.to_string())
+}
+
+/// The multi-select scenario deletes songs: five copies under made-up names, in its own folder.
+fn prepare_select(data: &Path) -> Result<(), String> {
+    let mp3 = smallest_mp3(3)?;
+    let rock = data.join("music").join("Rock");
+    std::fs::create_dir_all(&rock).map_err(|e| e.to_string())?;
+    for (i, name) in ["One", "Two", "Three", "Four", "Five"].iter().enumerate() {
+        let bytes = std::fs::read(&mp3[i % mp3.len()].1).map_err(|e| e.to_string())?;
+        std::fs::write(rock.join(format!("{name}.mp3")), mediadrop_core::download::id3::retag(&bytes, name, "Tester", "", None)).map_err(|e| e.to_string())?;
+    }
+    let _ = std::fs::remove_file(data.join("library.json"));
+    let _ = std::fs::remove_file(data.join("queue.json"));
+    let mut prefs = mediadrop_core::prefs::Prefs::load(data);
+    prefs.root = data.join("music").to_string_lossy().into_owned();
+    prefs.liked.clear();
+    prefs.hidden.clear();
     prefs.save(data).map_err(|e| e.to_string())
 }
 

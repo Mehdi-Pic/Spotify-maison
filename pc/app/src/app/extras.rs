@@ -21,6 +21,11 @@ impl App {
         self.tick_normalize();
         self.tick_downloads();
         self.tick_sync();
+        if let Some(news) = self.fix.poll(&self.dir) {
+            // Files changed on disk: read them again (titles, keys and order stay the same).
+            self.rescan();
+            self.toast(news);
+        }
         let picked: Vec<(FileTask, Option<PathBuf>)> = self.file_rx.try_iter().collect();
         for (task, path) in picked {
             if let Some(p) = path {
@@ -36,31 +41,22 @@ impl App {
 
     /// Loud songs are turned down; a song not measured yet keeps the level until it is.
     fn tick_normalize(&mut self) {
+        let next = self.player.queue.auto_next_index().map(|i| self.player.queue.items()[i].path.clone());
+        let next = next.and_then(|p| self.lib.tracks.get(&p).cloned());
         let cur = self.player.current_track().cloned();
-        let want = match (&cur, self.prefs.normalize) {
-            (Some(t), true) => {
+        // The next one's gain is needed before it starts: it may overlap the end of this one.
+        let mut gain = |t: &Option<Track>| match t {
+            Some(t) if self.prefs.normalize => {
                 let v = self.loud.volume(t);
-                if v.is_none() && self.norm_asked != t.key {
-                    self.norm_asked = t.key.clone();
+                if v.is_none() && self.norm_asked.insert(t.key.clone()) {
                     self.loud.measure_now(t);
-                    // Have the next song ready too.
-                    let next = self.player.queue.auto_next_index().map(|i| self.player.queue.items()[i].path.clone());
-                    if let Some(n) = next.and_then(|p| self.lib.tracks.get(&p).cloned())
-                        && self.loud.volume(&n).is_none()
-                    {
-                        self.loud.measure_now(&n);
-                    }
                 }
                 v
             }
             _ => Some(1.0),
         };
-        if let Some(v) = want
-            && (self.player.norm_gain - v).abs() > 1e-4
-        {
-            self.player.norm_gain = v;
-            self.player.apply_gain();
-        }
+        let (c, n) = (gain(&cur), gain(&next));
+        self.player.set_norms(c, n);
     }
 
     pub fn set_normalize(&mut self, on: bool) {

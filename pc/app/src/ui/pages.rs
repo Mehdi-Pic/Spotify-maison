@@ -314,6 +314,18 @@ impl App {
                 ui.add_space(22.0);
 
                 section(ui, "Playback");
+                let mut keep = self.prefs.keep_playing_on_close;
+                let r = ui.checkbox(&mut keep, "Keep playing when the window is closed").on_hover_text("The music goes on with an icon in the notification area (bottom right of the screen): click it to open the window again, right-click it for play / pause, next, the mini player or Quit.");
+                probe::record(ui, "Keep playing when the window is closed", r.rect);
+                if r.changed() {
+                    self.prefs.keep_playing_on_close = keep;
+                    self.prefs_changed();
+                }
+                ui.horizontal(|ui| {
+                    if probe::button(ui, "Open the mini player").on_hover_text("A small window on top of the others, in place of this one").clicked() {
+                        self.open_mini(&ui.ctx().clone());
+                    }
+                });
                 let mut norm = self.prefs.normalize;
                 let r = ui.checkbox(&mut norm, "Same volume for every song").on_hover_text("Loud songs are turned down to match the others (measured once per song, on this computer).");
                 probe::record(ui, "Same volume for every song", r.rect);
@@ -331,6 +343,19 @@ impl App {
                         ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
                     }
                 }
+                ui.horizontal(|ui| {
+                    ui.label("Crossfade");
+                    let mut secs = self.prefs.crossfade_secs;
+                    let r = ui
+                        .add(egui::Slider::new(&mut secs, 0..=mediadrop_core::crossfade::MAX_SECS).custom_formatter(|v, _| if v < 0.5 { "Off".into() } else { format!("{v:.0} s") }))
+                        .on_hover_text("The end of a song overlaps the start of the next one. Off: songs follow each other without a gap. Songs that follow each other on an album never overlap, nor does a song on repeat; Next and Previous change songs at once.");
+                    probe::record(ui, "Crossfade", r.rect);
+                    if r.changed() {
+                        self.prefs.crossfade_secs = secs;
+                        self.player.set_crossfade(secs);
+                        self.prefs_changed();
+                    }
+                });
                 let mut fr = self.prefs.fewer_repeats;
                 if ui.checkbox(&mut fr, "Fewer repeats in shuffle").on_hover_text("Spreads each artist's songs over the queue and plays recently heard songs later. Off: purely random.").changed() {
                     self.prefs.fewer_repeats = fr;
@@ -372,6 +397,22 @@ impl App {
                 if crate::tools::find("yt-dlp", &self.prefs.ytdlp_path).is_none() {
                     ui.label(egui::RichText::new(crate::tools::YTDLP_MISSING).small().color(theme::DANGER));
                 }
+                ui.add_space(22.0);
+
+                section(ui, "Metadata");
+                ui.label(egui::RichText::new("Album, year, track number and cover from MusicBrainz, checked by you before anything is written. Titles, artists and file names never change. Also on a song's or a playlist's right-click menu.").color(theme::TEXT_DIM));
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if probe::button(ui, "Fix metadata of the whole library…").clicked() {
+                        let mut tracks: Vec<_> = self.lib.tracks.values().cloned().collect();
+                        tracks.sort_by(|a, b| (a.artist.to_lowercase(), a.title.to_lowercase()).cmp(&(b.artist.to_lowercase(), b.title.to_lowercase())));
+                        self.fix.start("the whole library".into(), tracks);
+                    }
+                    let n = self.fix.undo_size;
+                    if n > 0 && !self.fix.working() && probe::button(ui, format!("Undo last fix ({n} song{})", if n == 1 { "" } else { "s" })).clicked() {
+                        self.fix.undo(self.dir.clone());
+                    }
+                });
                 ui.add_space(22.0);
 
                 section(ui, "Backup");

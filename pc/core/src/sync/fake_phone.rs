@@ -40,6 +40,9 @@ pub struct PhoneData {
     pub rescans: usize,
     /// Answer 404 to /state, like the phone app before it existed.
     pub old_app: bool,
+    /// A state without times or removals, and a merge that only adds, like the phone app before
+    /// "the newest change wins".
+    pub version_1: bool,
     /// Cuts the connection after this many bytes of a GET /file.
     pub cut_download_after: Option<u64>,
     /// Cuts the connection after this many bytes of a PUT /file.
@@ -66,7 +69,11 @@ impl PhoneData {
     }
 
     pub fn export(&self) -> Value {
-        backup::export(&self.prefs, &Library::default(), &self.users, &self.stats)
+        let mut v = backup::export(&self.prefs, &Library::default(), &self.users, &self.stats);
+        if self.version_1 {
+            v = as_version_1(v);
+        }
+        v
     }
 
     fn log(&mut self, line: impl Into<String>) {
@@ -101,6 +108,7 @@ impl FakePhone {
             log: vec!["Waiting for the PC…".into()],
             rescans: 0,
             old_app: false,
+            version_1: false,
             cut_download_after: None,
             cut_upload_after: None,
             phone_id: "fakephone-1".into(),
@@ -385,7 +393,8 @@ fn handle(sock: TcpStream, data: &Mutex<PhoneData>, code: &str) {
             let parsed: Result<Value, String> = serde_json::from_slice(&body).map_err(|e| e.to_string());
             let mut d = data.lock().unwrap();
             let d = &mut *d;
-            let r = parsed.and_then(|o| backup::restore(&o, &mut d.prefs, &mut d.users, &mut d.stats));
+            let merge = if d.version_1 { backup::restore } else { backup::sync };
+            let r = parsed.and_then(|o| merge(&o, &mut d.prefs, &mut d.users, &mut d.stats));
             match r {
                 Ok(r) => {
                     d.log("Merged the PC's likes, playlists and stats");
@@ -526,4 +535,15 @@ fn receive(req: &Request, input: &mut impl Read, out: &mut TcpStream, data: &Mut
         }
     }
     let _ = std::fs::remove_file(&tmp);
+}
+
+fn as_version_1(mut v: Value) -> Value {
+    if let Some(o) = v.as_object_mut() {
+        o.retain(|k, _| !["liked_at", "unliked_at", "hidden_at", "unhidden_at", "deleted_playlists"].contains(&k.as_str()));
+        o.insert("version".into(), json!(1));
+        for p in o.get_mut("playlists").and_then(Value::as_array_mut).into_iter().flatten().filter_map(Value::as_object_mut) {
+            p.remove("modified");
+        }
+    }
+    v
 }

@@ -2,6 +2,7 @@ package com.mediadrop.music.data
 
 import android.content.Context
 import android.util.Log
+import com.mediadrop.music.sync.StateMerge
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -16,6 +17,8 @@ data class UserPlaylist(
     val name: String,
     val keys: List<String>,
     val created: Long,
+    /** When its name or songs last changed (ms); 0: not known (from before a sync used it). */
+    val modified: Long = 0,
 )
 
 /**
@@ -24,6 +27,9 @@ data class UserPlaylist(
  */
 class UserPlaylists(context: Context) {
     private val file = File(context.filesDir, "playlists.json")
+    private val deletedFile = File(context.filesDir, "playlists_deleted.json")
+    /** Deleted playlists (id -> ms), so that a sync deletes them on the other side too. */
+    private var deleted: Map<String, Long> = loadDeleted()
     private val _all = MutableStateFlow(load())
     val all: StateFlow<List<UserPlaylist>> = _all.asStateFlow()
 
@@ -60,10 +66,23 @@ class UserPlaylists(context: Context) {
         p.copy(keys = l)
     }
 
-    /** A backup being restored: its playlists replace those with the same id. */
-    fun merge(list: List<UserPlaylist>) = update { cur ->
-        val byId = list.associateBy { it.id }
-        cur.map { byId[it.id] ?: it } + list.filter { p -> cur.none { it.id == p.id } }
+    /** The playlists and the deleted ones, with their times (StateMerge). */
+    @Synchronized
+    fun lists() = StateMerge.Lists(_all.value, deleted)
+
+    /** Changes them all, times included (a sync or a restored backup). */
+    @Synchronized
+    fun change(block: (StateMerge.Lists) -> StateMerge.Lists) {
+        val next = block(lists())
+        if (next == lists()) return
+        deleted = next.off
+        _all.value = next.on
+        try {
+            deletedFile.writeText(JSONObject(next.off).toString())
+            file.writeText(encode(next.on).toString())
+        } catch (e: Exception) {
+            Log.w(TAG, "Could not save playlists", e)
+        }
     }
 
     private fun edit(id: String, block: (UserPlaylist) -> UserPlaylist) =
@@ -72,13 +91,14 @@ class UserPlaylists(context: Context) {
     @Synchronized
     private fun update(block: (List<UserPlaylist>) -> List<UserPlaylist>) {
         val next = block(_all.value)
-        if (next == _all.value) return
-        _all.value = next
-        try {
-            file.writeText(encode(next).toString())
-        } catch (e: Exception) {
-            Log.w(TAG, "Could not save playlists", e)
-        }
+        if (next != _all.value) change { StateMerge.changeLists(it, next, System.currentTimeMillis()) }
+    }
+
+    private fun loadDeleted(): Map<String, Long> = try {
+        if (deletedFile.exists()) times(JSONObject(deletedFile.readText())) else emptyMap()
+    } catch (e: Exception) {
+        Log.w(TAG, "Deleted playlists unreadable", e)
+        emptyMap()
     }
 
     private fun load(): List<UserPlaylist> = try {
@@ -94,7 +114,7 @@ class UserPlaylists(context: Context) {
         fun encode(list: List<UserPlaylist>) = JSONArray().apply {
             list.forEach { p ->
                 put(JSONObject().apply {
-                    put("id", p.id); put("name", p.name); put("created", p.created)
+                    put("id", p.id); put("name", p.name); put("created", p.created); put("modified", p.modified)
                     put("keys", JSONArray(p.keys))
                 })
             }
@@ -105,8 +125,11 @@ class UserPlaylists(context: Context) {
             val k = o.getJSONArray("keys")
             UserPlaylist(
                 o.getString("id"), o.getString("name"),
-                List(k.length()) { k.getString(it) }, o.optLong("created"),
+                List(k.length()) { k.getString(it) }, o.optLong("created"), o.optLong("modified"),
             )
         }
+
+        /** {name: ms} as a map. */
+        fun times(o: JSONObject?): Map<String, Long> = o?.keys()?.asSequence()?.associateWith { o.optLong(it) }.orEmpty()
     }
 }

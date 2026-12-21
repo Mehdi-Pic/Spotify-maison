@@ -5,9 +5,12 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
 
+use crate::lww::{self, Lists, Times};
 use crate::model::USER_PREFIX;
 use crate::rng::Rng;
 use crate::storage::{now_ms, write_atomic};
+
+const DELETED: &str = "playlists_deleted.json";
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct UserPlaylist {
@@ -15,12 +18,16 @@ pub struct UserPlaylist {
     pub name: String,
     pub keys: Vec<String>,
     pub created: i64,
+    /// When its name or songs last changed (ms); 0: not known (from before a sync used it).
+    pub modified: i64,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct UserPlaylists {
     file: Option<PathBuf>,
     pub all: Vec<UserPlaylist>,
+    /// Deleted playlists (id -> ms), so that a sync deletes them on the other side too.
+    pub deleted: Times,
 }
 
 impl UserPlaylists {
@@ -32,7 +39,8 @@ impl UserPlaylists {
             .and_then(|t| serde_json::from_str::<Value>(&t).ok())
             .map(|v| decode(&v))
             .unwrap_or_default();
-        UserPlaylists { file: Some(file), all }
+        let deleted = std::fs::read_to_string(dir.join(DELETED)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        UserPlaylists { file: Some(file), all, deleted }
     }
 
     /// Not saved anywhere (tests).
@@ -51,7 +59,7 @@ impl UserPlaylists {
         let id = format!("{USER_PREFIX}{}-{}", &hex[..8], &hex[8..]);
         let clean = if name.trim().is_empty() { "My playlist".to_string() } else { name.trim().to_string() };
         let keys = crate::prefs::distinct(keys.to_vec());
-        self.update(|l| l.push(UserPlaylist { id: id.clone(), name: clean, keys, created: now_ms() }));
+        self.update(|l| l.push(UserPlaylist { id: id.clone(), name: clean, keys, created: now_ms(), modified: 0 }));
         id
     }
 
@@ -109,17 +117,17 @@ impl UserPlaylists {
         });
     }
 
-    /// A backup being restored: its playlists replace those with the same id.
-    pub fn merge(&mut self, list: &[UserPlaylist]) {
-        self.update(|cur| {
-            for p in cur.iter_mut() {
-                if let Some(o) = list.iter().find(|o| o.id == p.id) {
-                    *p = o.clone();
-                }
-            }
-            let new: Vec<UserPlaylist> = list.iter().filter(|p| !cur.iter().any(|c| c.id == p.id)).cloned().collect();
-            cur.extend(new);
-        });
+    /// The playlists and the deleted ones, with their times (`lww`).
+    pub fn lists(&self) -> Lists {
+        Lists { on: self.all.clone(), off: self.deleted.clone() }
+    }
+
+    /// Replaces them all, times included (after a sync or a restored backup).
+    pub fn set_lists(&mut self, l: Lists) {
+        if l != self.lists() {
+            (self.all, self.deleted) = (l.on, l.off);
+            self.save();
+        }
     }
 
     fn edit(&mut self, id: &str, f: impl FnOnce(&mut UserPlaylist)) {
@@ -131,12 +139,17 @@ impl UserPlaylists {
     }
 
     fn update(&mut self, f: impl FnOnce(&mut Vec<UserPlaylist>)) {
-        let before = self.all.clone();
-        f(&mut self.all);
-        if before == self.all {
-            return;
+        let before = self.lists();
+        let mut next = before.on.clone();
+        f(&mut next);
+        if before.on != next {
+            self.set_lists(lww::change_lists(&before, next, now_ms()));
         }
+    }
+
+    fn save(&self) {
         if let Some(file) = &self.file {
+            let _ = write_atomic(&file.with_file_name(DELETED), json!(self.deleted).to_string().as_bytes());
             let _ = write_atomic(file, encode(&self.all).to_string().as_bytes());
         }
     }
@@ -145,7 +158,7 @@ impl UserPlaylists {
 pub fn encode(list: &[UserPlaylist]) -> Value {
     Value::Array(
         list.iter()
-            .map(|p| json!({"id": p.id, "name": p.name, "created": p.created, "keys": p.keys}))
+            .map(|p| json!({"id": p.id, "name": p.name, "created": p.created, "modified": p.modified, "keys": p.keys}))
             .collect(),
     )
 }
@@ -160,6 +173,7 @@ pub fn decode(v: &Value) -> Vec<UserPlaylist> {
                         name: o.get("name")?.as_str()?.to_string(),
                         keys: o.get("keys")?.as_array()?.iter().filter_map(|k| k.as_str().map(str::to_string)).collect(),
                         created: o.get("created").and_then(Value::as_i64).unwrap_or(0),
+                        modified: o.get("modified").and_then(Value::as_i64).unwrap_or(0),
                     })
                 })
                 .collect()
@@ -194,21 +208,24 @@ mod tests {
     }
 
     #[test]
-    fn merge_replaces_by_id_and_round_trips() {
-        let mut u = UserPlaylists::in_memory();
-        u.all = vec![
-            UserPlaylist { id: "u:1".into(), name: "One".into(), keys: k(&["a"]), created: 1 },
-            UserPlaylist { id: "u:2".into(), name: "Two".into(), keys: k(&[]), created: 2 },
-        ];
-        let other = vec![
-            UserPlaylist { id: "u:2".into(), name: "Two!".into(), keys: k(&["x"]), created: 2 },
-            UserPlaylist { id: "u:3".into(), name: "Three".into(), keys: k(&[]), created: 3 },
-        ];
-        u.merge(&other);
-        assert_eq!(vec!["One", "Two!", "Three"], u.all.iter().map(|p| p.name.as_str()).collect::<Vec<_>>());
-        assert_eq!(u.all, decode(&encode(&u.all)));
-        // The Android JSON: "created" may be missing.
+    fn saved_with_their_times_and_the_deleted_ones() {
+        let dir = std::env::temp_dir().join(format!("md-lists-{}", std::process::id()));
+        let mut u = UserPlaylists::load(&dir);
+        let (a, b) = (u.create("One", &k(&["a"])), u.create("Two", &[]));
+        let t = u.get(&a).unwrap().modified;
+        assert!(t > 0);
+        u.rename(&a, "One!");
+        assert!(u.get(&a).unwrap().modified > t);
+        let two = u.get(&b).unwrap().modified;
+        u.move_playlist(1, 0);
+        assert_eq!(two, u.get(&b).unwrap().modified, "the sidebar's order is this PC's own");
+        u.delete(&b);
+        let back = UserPlaylists::load(&dir);
+        assert_eq!(u.lists(), back.lists());
+        assert_eq!(vec![&b], back.deleted.keys().collect::<Vec<_>>());
+        let _ = std::fs::remove_dir_all(dir);
+        // JSON from before the times.
         let parsed = decode(&serde_json::from_str(r#"[{"id":"u:abc","name":"N","keys":["k|t|1"]}]"#).unwrap());
-        assert_eq!(0, parsed[0].created);
+        assert_eq!((0, 0), (parsed[0].created, parsed[0].modified));
     }
 }

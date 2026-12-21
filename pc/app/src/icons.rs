@@ -35,6 +35,7 @@ pub enum Icon {
     Folder,
     NowPlaying,
     Phone,
+    Expand,
 }
 
 fn line(p: &Painter, a: Pos2, b: Pos2, s: Stroke) {
@@ -207,6 +208,12 @@ pub fn paint(p: &Painter, rect: Rect, icon: Icon, color: Color32) {
         }
         Icon::Folder => {
             open_path(p, vec![at(3.5, 7.0), at(3.5, 19.0), at(20.5, 19.0), at(20.5, 8.5), at(11.0, 8.5), at(9.0, 6.0), at(3.5, 6.0), at(3.5, 7.0)], st);
+        }
+        Icon::Expand => {
+            open_path(p, vec![at(13.5, 5.0), at(19.0, 5.0), at(19.0, 10.5)], st);
+            line(p, at(19.0, 5.0), at(12.5, 11.5), st);
+            open_path(p, vec![at(10.5, 19.0), at(5.0, 19.0), at(5.0, 13.5)], st);
+            line(p, at(5.0, 19.0), at(11.5, 12.5), st);
         }
         Icon::NowPlaying => {
             for (x, h) in [(6.0, 10.0), (10.0, 15.0), (14.0, 7.0), (18.0, 12.0)] {

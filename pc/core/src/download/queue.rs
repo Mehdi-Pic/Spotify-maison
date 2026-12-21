@@ -163,7 +163,7 @@ mod tests {
         assert!(already_there(&lib, &item, &rock, "C:\\m\\Rock").is_some());
         assert!(already_there(&lib, &item, &unsorted, "C:\\m").is_none(), "another folder may get a copy");
         assert!(already_there(&lib, &item, &mix, "C:\\m").is_some(), "an app playlist takes the library's copy");
-        let users = vec![UserPlaylist { id: "u1".into(), name: "Mix".into(), keys: vec![lib.tracks["C:\\m\\Daft Punk - One More Time.mp3"].key.clone()], created: 0 }];
+        let users = vec![UserPlaylist { id: "u1".into(), name: "Mix".into(), keys: vec![lib.tracks["C:\\m\\Daft Punk - One More Time.mp3"].key.clone()], created: 0, modified: 0 }];
         assert_eq!(vec!["Rock".to_string()], already_in(&lib, &users, "Uprising", "Muse"));
         assert_eq!(vec!["Mix".to_string(), "Unsorted".to_string()], already_in(&lib, &users, "One More Time", "Daft Punk"));
         assert!(already_in(&lib, &users, "Other", "Muse").is_empty());

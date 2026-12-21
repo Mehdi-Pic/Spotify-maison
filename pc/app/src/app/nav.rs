@@ -16,7 +16,7 @@ impl App {
         self.history.truncate(self.hist_pos + 1);
         self.history.push(r);
         self.hist_pos = self.history.len() - 1;
-        self.selected = None;
+        self.clear_selection();
         if self.history.len() > 100 {
             self.history.remove(0);
             self.hist_pos -= 1;
@@ -26,14 +26,14 @@ impl App {
     pub fn back(&mut self) {
         if self.hist_pos > 0 {
             self.hist_pos -= 1;
-            self.selected = None;
+            self.clear_selection();
         }
     }
 
     pub fn forward(&mut self) {
         if self.hist_pos + 1 < self.history.len() {
             self.hist_pos += 1;
-            self.selected = None;
+            self.clear_selection();
         }
     }
 

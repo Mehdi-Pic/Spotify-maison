@@ -3,9 +3,12 @@
 
 pub mod backup;
 pub mod covers;
+pub mod crossfade;
 pub mod download;
+pub mod fixmeta;
 pub mod loudness;
 pub mod lyrics;
+pub mod lww;
 pub mod marks;
 pub mod model;
 pub mod net;

@@ -9,15 +9,23 @@ use egui::{Key, Modifiers};
 use mediadrop_core::model::{Track, ALL_SONGS_ID};
 
 mod extras;
+mod crossfade;
+mod fixmeta;
 mod library;
 mod playing;
+mod select;
 mod sync;
+mod window;
 
 use extras::{backup, download, download_live, lyrics, normalize};
 use library::{likes_menu, persist_1, persist_2, playlists, search};
 use playing::{media_keys, media_panel_live, playback, queue_edit, sleep, stats};
 use sync::{sync, sync_from_phone, sync_from_phone_real_live, sync_real_live, sync_send, sync_send_real_live};
 use extras::{audio_live, download_real_live, empty};
+use fixmeta::fix_metadata;
+use crossfade::{crossfade, crossfade_live};
+use select::multi_select;
+use window::tray_scenario;
 use super::{check, ensure, setup, shot, t, wait_for, Scenario, Step};
 use crate::app::{App, RightView, Route};
 
@@ -43,6 +51,11 @@ pub static ALL: &[Scenario] = &[
     Scenario { name: "sync", about: "sync with a stand-in phone (SyncServer.kt's protocol): discovery, wrong code, preview, files both ways, deletions, likes and playlists, again, lost connection", build: sync },
     Scenario { name: "empty", about: "empty and error states: missing music folder, empty folder, empty playlists, no results, empty queue", build: empty },
     Scenario { name: "sync-send", about: "a song dropped in the music folder and one downloaded in the app: the hint, the preview, sent to the stand-in phone into the same folders", build: sync_send },
+    Scenario { name: "crossfade", about: "the setting; the next song takes over that long before the end; pause, skip and repeat one around it; listened time counted once", build: crossfade },
+    Scenario { name: "crossfade-live", about: "two steady tones at 2 %: the level Windows reads during a crossfade, each with its own gain, and no gap with the crossfade off", build: crossfade_live },
+    Scenario { name: "multi-select", about: "Ctrl / Shift+click and Ctrl+A in a song table; the menu acts on the selection: queue, playlist, like, hide, fix metadata, one confirmation to delete", build: multi_select },
+    Scenario { name: "tray", about: "closing keeps playing (no window left), the icon's menu through Windows, a second launch shows the window, the mini player on top and its place remembered, the setting", build: tray_scenario },
+    Scenario { name: "fix-metadata", about: "album, year, track and cover from a stand-in MusicBrainz: one song from its menu, the whole library from Settings, review and ticks, undo twice, cancel from a playlist", build: fix_metadata },
     Scenario { name: "sync-from-phone", about: "a sync with the code pairs the stand-in phone; its “Sync with PC now” then starts a sync the app runs by itself; Forget stops it", build: sync_from_phone },
     Scenario { name: "sync-from-phone-real-live", about: "the real phone: dry check, a sync with the code pairs it, then its “Sync with PC now” (pressed on the phone) sends one test song; stops if anything real would move", build: sync_from_phone_real_live },
     Scenario { name: "sync-real-live", about: "the real phone over Wi-Fi (code in MEDIADROP_PHONE_CODE, found by itself) up to the preview, then Cancel: nothing is synced", build: sync_real_live },

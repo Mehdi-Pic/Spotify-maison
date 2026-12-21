@@ -2,6 +2,8 @@
 
 mod bar;
 mod download;
+mod fixmeta;
+pub mod mini;
 mod sync;
 mod lyrics;
 mod pages;
@@ -27,15 +29,18 @@ pub enum Action {
     PlayAll(String),
     TogglePlay,
     ToggleShuffleMode,
-    Select(String),
+    /// A click on a row: the page's rows in order, the row, Ctrl, Shift.
+    Select(Vec<String>, String, bool, bool),
+    SelectAll(Vec<String>),
+    SetLiked(Vec<String>, bool),
     ToggleLike(String),
-    PlayNext(String),
-    AddToQueue(String),
+    PlayNext(Vec<String>),
+    AddToQueue(Vec<String>),
     AddTo(String, Vec<String>),
     NewPlaylistWith(Vec<String>),
-    RemoveFrom(String, String),
-    SetHidden(String, bool),
-    AskDelete(String),
+    RemoveFrom(String, Vec<String>),
+    SetHidden(Vec<String>, bool),
+    AskDelete(Vec<String>),
     OpenArtist(String),
     OpenAlbum(String),
     Open(Route),
@@ -48,6 +53,10 @@ pub enum Action {
     ClearUpcoming,
     Rename(String),
     AskDeletePlaylist(String),
+    /// Fix metadata of these songs (paths), described as the second value.
+    FixMeta(Vec<String>, String),
+    /// Fix metadata of a playlist's songs.
+    FixPlaylist(String),
 }
 
 impl App {
@@ -62,23 +71,29 @@ impl App {
                         self.play_all(&id);
                     }
                 }
+                Action::FixMeta(paths, scope) => {
+                    let tracks = paths.iter().filter_map(|p| self.lib.tracks.get(p).cloned()).collect();
+                    self.fix.start(scope, tracks);
+                }
+                Action::FixPlaylist(id) => {
+                    if let Some(v) = self.find(&id) {
+                        let (name, tracks) = (v.name.clone(), v.tracks.clone());
+                        self.fix.start(name, tracks);
+                    }
+                }
                 Action::TogglePlay => self.player.toggle_play(),
                 Action::ToggleShuffleMode => self.toggle_shuffle(),
-                Action::Select(p) => self.selected = Some(p),
+                Action::Select(rows, p, ctrl, shift) => self.select(&rows, &p, ctrl, shift),
+                Action::SelectAll(rows) => self.selected = rows.into_iter().collect(),
+                Action::SetLiked(p, like) => self.set_liked(&p, like),
                 Action::ToggleLike(p) => self.toggle_like(&p),
-                Action::PlayNext(p) => {
-                    self.player.enqueue(&p, true);
-                    self.toast("Playing next");
-                }
-                Action::AddToQueue(p) => {
-                    self.player.enqueue(&p, false);
-                    self.toast("Added to queue");
-                }
+                Action::PlayNext(p) => self.enqueue(&p, true),
+                Action::AddToQueue(p) => self.enqueue(&p, false),
                 Action::AddTo(id, paths) => self.add_to(&id, &paths),
                 Action::NewPlaylistWith(paths) => self.dialog = Some(Dialog::CreatePlaylist { name: String::new(), add: paths }),
                 Action::RemoveFrom(id, p) => self.remove_from(&id, &p),
                 Action::SetHidden(p, h) => self.set_hidden(&p, h),
-                Action::AskDelete(p) => self.dialog = Some(Dialog::DeleteFile { path: p }),
+                Action::AskDelete(p) => self.dialog = Some(Dialog::DeleteFiles { paths: p }),
                 Action::OpenArtist(n) => self.open_artist(&n),
                 Action::OpenAlbum(a) => self.open_album(&a),
                 Action::Open(r) => self.open(r),
@@ -196,6 +211,7 @@ impl App {
 
         self.dialogs(ui.ctx(), &mut actions);
         self.download_dialog(ui.ctx());
+        self.fix_dialog(ui.ctx());
         self.toasts_ui(ui.ctx());
         self.sync_hint_ui(ui.ctx());
         self.apply(actions);
@@ -206,7 +222,7 @@ impl App {
     fn sync_hint_ui(&mut self, ctx: &egui::Context) {
         let Some(n) = self.sync_hint else { return };
         // Not over the Sync page or a dialog.
-        if *self.route() == crate::app::Route::Sync || self.dl.open || self.dialog.is_some() {
+        if *self.route() == crate::app::Route::Sync || self.dl.open || self.fix.open || self.dialog.is_some() {
             return;
         }
         let text = format!("{n} new {} not on your phone yet", if n == 1 { "song" } else { "songs" });
@@ -327,19 +343,30 @@ impl App {
                         next = Some(Dialog::DeletePlaylist { id });
                     }
                 }
-                Dialog::DeleteFile { path } => {
-                    let title = self.track(&path).map(|t| format!("{} — {}", t.title, t.artist)).unwrap_or_else(|| path.clone());
-                    ui.label(egui::RichText::new("Delete this file?").font(theme::bold(20.0)));
+                Dialog::DeleteFiles { paths } => {
+                    let name = |path: &String| self.track(path).map(|t| format!("{} — {}", t.title, t.artist)).unwrap_or_else(|| path.clone());
+                    let one = paths.len() == 1;
+                    let head = if one { "Delete this file?".to_string() } else { format!("Delete {} files?", paths.len()) };
+                    probe::text(ui, egui::RichText::new(head).font(theme::bold(20.0)));
                     ui.add_space(8.0);
-                    ui.label(title);
-                    ui.label(egui::RichText::new(&path).small().color(theme::TEXT_DIM));
+                    const LISTED: usize = 8;
+                    for p in paths.iter().take(LISTED) {
+                        ui.label(name(p));
+                    }
+                    if one {
+                        ui.label(egui::RichText::new(&paths[0]).small().color(theme::TEXT_DIM));
+                    } else if paths.len() > LISTED {
+                        ui.label(egui::RichText::new(format!("… and {} more", paths.len() - LISTED)).color(theme::TEXT_DIM));
+                    }
                     ui.add_space(4.0);
-                    ui.label(egui::RichText::new("It goes to the Recycle Bin.").color(theme::TEXT_DIM));
+                    ui.label(egui::RichText::new(if one { "It goes to the Recycle Bin." } else { "They go to the Recycle Bin." }).color(theme::TEXT_DIM));
                     ui.add_space(14.0);
                     ui.horizontal(|ui| {
                         let b = egui::Button::new(egui::RichText::new("Delete").color(Color32::BLACK)).fill(theme::DANGER);
-                        if ui.add(b).clicked() {
-                            self.delete_file(&path);
+                        let b = ui.add(b);
+                        probe::record(ui, "Confirm delete", b.rect);
+                        if b.clicked() {
+                            self.delete_files(&paths);
                             keep = false;
                         }
                         if probe::button(ui, "Cancel").clicked() {
@@ -347,7 +374,7 @@ impl App {
                         }
                     });
                     if keep {
-                        next = Some(Dialog::DeleteFile { path });
+                        next = Some(Dialog::DeleteFiles { paths });
                     }
                 }
             }

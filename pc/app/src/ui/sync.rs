@@ -182,7 +182,8 @@ impl App {
             "Songs deleted in the phone app go to this PC's recycle bin. You see the list before anything happens.",
             "A song you delete on this PC is not copied back from the phone (delete it there too).",
             "Likes, hidden songs, playlists and listening stats are merged: both sides end with the same.",
-            "Merging only adds: un-liking a song or deleting a playlist on one side does not carry over. A playlist changed on both sides ends as the phone has it.",
+            "The last change wins, on either side: un-liking or showing a hidden song again, and deleting a playlist, carry over too. A playlist changed on both sides keeps the version changed last, whole.",
+            "Likes and playlists from before this version have no date: they stay until you remove them on one side.",
         ] {
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new("•").color(theme::TEXT_DIM));

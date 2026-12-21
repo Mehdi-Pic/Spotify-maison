@@ -116,7 +116,11 @@ Organisation du code :
    - un morceau supprimé sur le PC (noté dans `deleted.txt`) n'est pas recopié depuis le téléphone ;
    - likes, morceaux masqués, playlists et statistiques fusionnés dans les deux sens : le PC
      fusionne ceux du téléphone puis lui renvoie le résultat ; les deux côtés finissent
-     identiques et une deuxième synchro ne change rien.
+     identiques et une deuxième synchro ne change rien. Le dernier changement gagne : un like
+     retiré ou une playlist supprimée d'un côté l'est aussi de l'autre, et une playlist modifiée
+     des deux côtés garde en entier la version modifiée en dernier (`core/src/lww.rs`, mêmes cas
+     de test que le téléphone : `lww_vectors.txt`). Les likes et playlists d'avant ces dates
+     restent tant qu'on ne les retire pas. Il faut la même version de l'app sur le téléphone.
 4. *Start sync*, puis un résumé (envoyés, reçus, mis à la corbeille, échecs).
 
 ### Lancer la synchro depuis le téléphone

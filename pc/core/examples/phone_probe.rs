@@ -7,6 +7,10 @@
 //!   check     <addr> <code>                 wrong code, /hello, /files, /state (counts only)
 //!   roundtrip <addr> <code> <mp3> <folder>  PUT to _synctest/ (only that folder), GET back, same-size skip
 //!   state-noop <addr> <code>                POST the phone's own state back, compare before / after
+//!   fake      <temp folder>                 a stand-in phone for 40 s (code 482913), to rehearse
+//!   lww       <addr> <code> <temp data folder> pull|add|remove <song key>
+//!             "the newest change wins", with one test like and one test playlist from a temporary
+//!             PC profile that starts as the phone's own state; stops if anything else would change
 //!   preview   <addr> <code> <data copy> <music root>  what a sync would do (data copy: never the real one)
 
 use std::path::{Path, PathBuf};
@@ -100,6 +104,17 @@ fn main() {
                 println!("before: {}\nafter:  {}", counts(&before), counts(&after));
             }
         }
+        "fake" => {
+            let phone = sync::fake_phone::FakePhone::start(Path::new(arg(1)), "482913", 0).unwrap();
+            {
+                let mut d = phone.data.lock().unwrap();
+                d.prefs.liked = vec!["real|one|100".into(), "real|two|200".into()];
+                d.users.create("Real list", &["real|one|100".to_string()]);
+            }
+            println!("{}", phone.addr);
+            std::thread::sleep(Duration::from_secs(40));
+        }
+        "lww" => lww(&client(arg(1), arg(2)), Path::new(arg(3)), arg(4), arg(5)),
         "preview" => preview(&client(arg(1), arg(2)), Path::new(arg(3)), Path::new(arg(4))),
         other => panic!("unknown command {other}"),
     }
@@ -155,4 +170,51 @@ fn preview(c: &Client, data: &Path, root: &Path) {
     println!("state merge: the PC would gain {} ; the phone would gain {}", pc_gains.describe(), phone_gains.describe());
     println!("phone state: {}", counts(&state));
     println!("merged state: {}", counts(&merged));
+}
+
+const TEST_LIST: &str = "Synctest F5";
+
+fn lww(c: &Client, data: &Path, step: &str, song: &str) {
+    use mediadrop_core::{backup, model::Library, playlists::UserPlaylists, prefs::Prefs, stats::Stats};
+    assert!(!data.starts_with(std::env::var("APPDATA").unwrap()), "use a temporary folder");
+    std::fs::create_dir_all(data).unwrap();
+    let (mut prefs, mut users, mut stats, lib) = (Prefs::load(data), UserPlaylists::load(data), Stats::load(data), Library::default());
+    let phone = c.get_state().expect("state").expect("no /state");
+    assert_eq!(2, phone["version"], "the phone app is too old");
+    let (gained, _) = sync::merge_into(&phone, &mut prefs, &lib, &mut users, &mut stats).expect("merge");
+    println!("phone: {}; the temporary PC gained {}", counts(&phone), gained.describe());
+    match step {
+        "pull" => {}
+        "add" => {
+            let mut liked = vec![song.to_string()];
+            liked.extend(prefs.liked.iter().cloned());
+            prefs.set_liked(liked);
+            users.create(TEST_LIST, &[song.to_string()]);
+        }
+        "remove" => {
+            prefs.set_liked(prefs.liked.iter().filter(|k| *k != song).cloned().collect());
+            let ids: Vec<String> = users.all.iter().filter(|p| p.name == TEST_LIST).map(|p| p.id.clone()).collect();
+            ids.iter().for_each(|id| users.delete(id));
+        }
+        other => panic!("unknown step {other}"),
+    }
+    let mine = backup::export(&prefs, &lib, &users, &stats);
+    let change = sync::added(&phone, &mine);
+    println!("the phone would gain {}", change.describe());
+    let rest = |v: &Value| {
+        let mut d = sync::digest(v);
+        d["liked"].as_array_mut().unwrap().retain(|k| k != song);
+        d["playlists"].as_array_mut().unwrap().retain(|p| p["name"] != TEST_LIST);
+        d
+    };
+    assert_eq!(rest(&phone), rest(&mine), "STOP: something else than the test data would change");
+    if step != "pull" {
+        c.post_state(&mine).expect("POST /state");
+        let after = c.get_state().unwrap().unwrap();
+        assert_eq!(sync::digest(&mine), sync::digest(&after), "both sides end with the same");
+        println!("posted; both sides the same: {}", counts(&after));
+    }
+    let has = |v: &Value| (v["liked"].as_array().unwrap().iter().any(|k| k == song), v["playlists"].as_array().unwrap().iter().any(|p| p["name"] == TEST_LIST));
+    println!("(test like, test playlist) on the temporary PC: {:?}", has(&mine));
+    prefs.save(data).unwrap();
 }

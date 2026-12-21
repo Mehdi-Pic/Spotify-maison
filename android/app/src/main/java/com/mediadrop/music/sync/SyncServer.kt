@@ -295,7 +295,8 @@ class SyncServer(private val app: MusicApp) {
                 json(out, JSONObject().put("ok", true))
             }
             // Likes, hidden songs, playlists, stats and history, as a backup (Backup.kt). The PC
-            // merges them with its own, then posts the result back: both merges only add.
+            // merges them with its own, then posts the result back: on both sides the newest change wins
+            // (StateMerge), un-likes and deleted playlists included.
             "GET /state" -> {
                 val state = withContext(Dispatchers.Main) {
                     Backup.export(app.prefs, app.repository.library.value, app.userPlaylists, app.stats)
@@ -307,7 +308,7 @@ class SyncServer(private val app: MusicApp) {
                 if (req.length > MAX_STATE) return error(out, 400, "too large")
                 val text = readBody(req, MAX_STATE).toString(Charsets.UTF_8)
                 val r = try {
-                    withContext(Dispatchers.Main) { Backup.restore(JSONObject(text), app.prefs, app.userPlaylists, app.stats) }
+                    withContext(Dispatchers.Main) { Backup.sync(JSONObject(text), app.prefs, app.userPlaylists, app.stats) }
                 } catch (e: Exception) {
                     return error(out, 400, e.message ?: "bad state")
                 }

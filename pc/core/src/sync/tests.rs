@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use super::fake_phone::FakePhone;
 use super::*;
@@ -216,8 +216,8 @@ fn likes_playlists_and_stats_merge_both_ways_and_a_second_sync_changes_nothing()
 
     let (_, r) = pc.sync(&phone);
     assert_eq!(None, r.error);
-    assert_eq!(Some(Added { liked: 1, hidden: 1, playlists: 1, listens: 1 }), r.pc_gained);
-    assert_eq!(Some(Added { liked: 1, hidden: 1, playlists: 1, listens: 1 }), r.phone_gained);
+    assert_eq!(Some(Added { liked: 1, hidden: 1, playlists: 1, listens: 1, ..Default::default() }), r.pc_gained);
+    assert_eq!(Some(Added { liked: 1, hidden: 1, playlists: 1, listens: 1, ..Default::default() }), r.phone_gained);
     assert_eq!("1 liked song, 1 hidden song, 1 playlist, 1 listen", r.pc_gained.unwrap().describe());
     let phone_state = phone.data.lock().unwrap().export();
     assert_eq!(digest(&pc.export()), digest(&phone_state), "both sides end with the same");
@@ -236,21 +236,87 @@ fn likes_playlists_and_stats_merge_both_ways_and_a_second_sync_changes_nothing()
 }
 
 #[test]
-fn a_playlist_changed_on_both_sides_ends_as_the_phone_has_it() {
+fn a_playlist_changed_on_both_sides_ends_as_the_last_change() {
     let dir = temp("state-conflict");
     let phone = FakePhone::start(&dir.join("phone"), "333333", 0).unwrap();
     let mut pc = Pc::new(&dir.join("pc"));
     let id = pc.users.create("Road", &["a|a|1".to_string()]);
     {
         let mut d = phone.data.lock().unwrap();
-        d.users.merge(&pc.users.all.clone());
+        d.users.set_lists(pc.users.lists());
         d.users.add(&id, &["phone|b|2".to_string()]);
     }
+    // Later than the phone's change.
+    std::thread::sleep(std::time::Duration::from_millis(5));
     pc.users.add(&id, &["pc|c|3".to_string()]);
     pc.sync(&phone);
-    let road = pc.users.get(&id).unwrap().keys.clone();
-    assert_eq!(vec!["a|a|1", "phone|b|2"], road);
+    assert_eq!(vec!["a|a|1", "pc|c|3"], pc.users.get(&id).unwrap().keys);
     assert_eq!(digest(&pc.export()), digest(&phone.data.lock().unwrap().export()));
+
+    // Then on the phone: its version wins.
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    phone.data.lock().unwrap().users.rename(&id, "Trip");
+    pc.sync(&phone);
+    assert_eq!("Trip", pc.users.get(&id).unwrap().name);
+}
+
+#[test]
+fn removals_carry_over_both_ways_and_stay_removed() {
+    let dir = temp("state-removals");
+    let phone = FakePhone::start(&dir.join("phone"), "333333", 0).unwrap();
+    let mut pc = Pc::new(&dir.join("pc"));
+    // Likes from before the times on both sides.
+    pc.prefs.liked = ["a", "b", "c"].map(String::from).to_vec();
+    phone.data.lock().unwrap().prefs.liked = ["a", "b", "d"].map(String::from).to_vec();
+    pc.prefs.set_hidden(vec!["h".into()]);
+    let id = pc.users.create("Road", &["a".to_string()]);
+    let (_, r) = pc.sync(&phone);
+    assert_eq!(0, r.pc_gained.unwrap().removed() + r.phone_gained.unwrap().removed(), "the first sync removes nothing");
+    assert_eq!(4, pc.prefs.liked.len());
+
+    // Removed on the phone: a like and the playlist. Removed on the PC: another like, a hidden song.
+    {
+        let mut d = phone.data.lock().unwrap();
+        let left = d.prefs.liked.iter().filter(|k| *k != "a").cloned().collect();
+        d.prefs.set_liked(left);
+        d.users.delete(&id);
+    }
+    let left = pc.prefs.liked.iter().filter(|k| *k != "b").cloned().collect();
+    pc.prefs.set_liked(left);
+    pc.prefs.set_hidden(vec![]);
+    let (_, r) = pc.sync(&phone);
+    assert_eq!(Some(Added { unliked: 1, playlists_deleted: 1, ..Default::default() }), r.pc_gained);
+    assert_eq!(Some(Added { unliked: 1, unhidden: 1, ..Default::default() }), r.phone_gained);
+    assert_eq!("nothing new (removed: 1 like, 1 playlist)", r.pc_gained.unwrap().describe());
+    let state = phone.data.lock().unwrap().export();
+    assert_eq!(digest(&pc.export()), digest(&state));
+    assert_eq!(json!({"liked": ["c", "d"], "hidden": []}), json!({"liked": digest(&state)["liked"], "hidden": state["hidden"]}));
+    assert!(pc.users.all.is_empty());
+
+    let (_, r) = pc.sync(&phone);
+    assert_eq!((Some(Added::default()), Some(Added::default())), (r.pc_gained, r.phone_gained));
+    // Liked again: it comes back on both sides.
+    pc.prefs.set_liked(vec!["a".into(), "c".into(), "d".into()]);
+    pc.sync(&phone);
+    assert!(phone.data.lock().unwrap().prefs.liked.contains(&"a".to_string()));
+}
+
+#[test]
+fn a_phone_from_before_the_times_keeps_what_the_pc_removed_and_brings_nothing_back() {
+    let dir = temp("state-v1");
+    let phone = FakePhone::start(&dir.join("phone"), "333333", 0).unwrap();
+    phone.data.lock().unwrap().version_1 = true;
+    let mut pc = Pc::new(&dir.join("pc"));
+    pc.prefs.liked = vec!["a".into(), "b".into()];
+    pc.sync(&phone);
+    pc.prefs.set_liked(vec!["b".into()]);
+    for _ in 0..2 {
+        let (_, r) = pc.sync(&phone);
+        assert_eq!(vec!["b"], pc.prefs.liked);
+        assert_eq!(Some(Added::default()), r.phone_gained);
+        assert!(r.state_note.unwrap().contains("update the phone app"));
+    }
+    assert_eq!(2, phone.data.lock().unwrap().prefs.liked.len());
 }
 
 #[test]

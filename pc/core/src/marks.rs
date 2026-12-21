@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 
 use crate::model::Library;
-use crate::prefs::Prefs;
+use crate::prefs::{distinct, Prefs};
 
 /// Old Android lists hold absolute paths; anything else is a song key.
 pub fn is_path(r: &str) -> bool {
@@ -56,8 +56,9 @@ pub fn migrate(lib: &Library, prefs: &mut Prefs) -> bool {
     let liked: Vec<String> = prefs.liked.iter().map(conv).collect();
     let hidden: Vec<String> = prefs.hidden.iter().map(conv).collect();
     let before = (prefs.liked.clone(), prefs.hidden.clone());
-    prefs.set_liked(liked);
-    prefs.set_hidden(hidden);
+    // Not a change by the user: no time.
+    prefs.liked = distinct(liked);
+    prefs.hidden = distinct(hidden);
     before != (prefs.liked.clone(), prefs.hidden.clone())
 }
 
@@ -100,10 +101,7 @@ pub fn forget(lib: &Library, prefs: &mut Prefs, path: &str, key: &str) {
     if lib.by_key(key).iter().any(|p| p != path) {
         return;
     }
-    let liked = prefs.liked.iter().filter(|r| *r != key && *r != path).cloned().collect();
-    prefs.set_liked(liked);
-    let hidden = prefs.hidden.iter().filter(|r| *r != key && *r != path).cloned().collect();
-    prefs.set_hidden(hidden);
+    prefs.forget(|r| r == key || r == path);
 }
 
 #[cfg(test)]
@@ -135,6 +133,10 @@ mod tests {
         assert_eq!(vec!["C:\\m\\x\\a.mp3"], liked_list(&lib, &p));
         toggle_like(&lib, &mut p, "C:\\m\\x\\a.mp3");
         assert!(p.liked.is_empty());
+        // The un-like is remembered for the next sync; liking again forgets it.
+        assert!(p.unliked_at["art|song|5"] > 0 && p.liked_at.is_empty());
+        toggle_like(&lib, &mut p, "C:\\m\\x\\a.mp3");
+        assert!(p.unliked_at.is_empty() && p.liked_at["art|song|5"] > 0);
     }
 
     #[test]
@@ -159,5 +161,6 @@ mod tests {
         assert_eq!(2, p.liked.len());
         forget(&lib, &mut p, "C:\\m\\y\\c.mp3", "art|other|7");
         assert_eq!(vec!["art|song|5"], p.liked);
+        assert!(p.unliked_at.is_empty(), "a deleted file is not an un-like");
     }
 }

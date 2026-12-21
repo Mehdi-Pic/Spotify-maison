@@ -47,6 +47,8 @@ interface IAudioSessionControl2 {
 interface IAudioMeterInformation { int GetPeakValue(out float peak); }
 
 public static class Meter {
+  // Every reading: ms since the start, peak.
+  public static System.Collections.Generic.List<double[]> Series = new System.Collections.Generic.List<double[]>();
   static IAudioMeterInformation Find(uint pid) {
     var en = (IMMDeviceEnumerator)new MMDeviceEnumerator();
     IMMDevice dev; Marshal.ThrowExceptionForHR(en.GetDefaultAudioEndpoint(0, 1, out dev));
@@ -79,11 +81,13 @@ public static class Meter {
   // Highest peak over the time, read every 10 ms; and how many readings were above silence.
   static float[] Measure(IAudioMeterInformation m, double seconds) {
     float max = 0; int loud = 0, all = 0;
+    var start = DateTime.UtcNow; Series.Clear();
     var end = DateTime.UtcNow.AddSeconds(seconds);
     while (DateTime.UtcNow < end) {
       float p; m.GetPeakValue(out p); all++;
       if (p > max) max = p;
       if (p > 0.001f) loud++;
+      Series.Add(new double[] { Math.Round((DateTime.UtcNow - start).TotalMilliseconds), p });
       Thread.Sleep(10);
     }
     return new float[] { max, loud, all };
@@ -91,8 +95,8 @@ public static class Meter {
 }
 "@
   $r = [Meter]::Run([uint32]$ProcessId, $Seconds, $Dir)
-  $res = @{ peak = $r[0]; loud = $r[1]; readings = $r[2] }
+  $res = @{ peak = $r[0]; loud = $r[1]; readings = $r[2]; series = [Meter]::Series }
 } catch {
   $res = @{ error = $_.Exception.Message }
 }
-$res | ConvertTo-Json -Compress | Set-Content -Encoding utf8 $out
+$res | ConvertTo-Json -Compress -Depth 4 | Set-Content -Encoding utf8 $out

@@ -201,17 +201,39 @@ fn clean(s: Option<std::borrow::Cow<'_, str>>) -> Option<String> {
     s.map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
 }
 
-fn extract(e: &Entry, covers: &CoverStore) -> Option<Track> {
-    let file = lofty::read_from_path(&e.path).ok()?;
-    let stem = e.path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+/// The song's identity as the scanner sees it ([`Track::key`]): title and artist from the tags,
+/// else from the file name, and the length. None when the file cannot be read.
+pub fn identity(path: &Path) -> Option<String> {
+    identity_as(path, path)
+}
+
+/// [`identity`] of the file `read`, as if it were named like `named` (a copy being written).
+pub fn identity_as(read: &Path, named: &Path) -> Option<String> {
+    let file = lofty::read_from_path(read).ok()?;
+    let (title, artist) = names(&file, named);
+    Some(crate::text::track_key(&artist, &title, file.properties().duration().as_millis() as i64))
+}
+
+/// Title and artist: from the tag the scanner reads, else from "Artist - Title" in the file name.
+fn names(file: &lofty::file::TaggedFile, path: &Path) -> (String, String) {
+    let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     let (fallback_artist, fallback_title) = parse_file_name(&stem);
-    let tag = file.primary_tag().or_else(|| file.first_tag());
-    let (mut title, mut artist, mut album, mut cover) = (None, None, None, None);
-    if let Some(tag) = tag {
+    let (mut title, mut artist) = (None, None);
+    if let Some(tag) = file.primary_tag().or_else(|| file.first_tag()) {
         title = clean(tag.title());
         artist = clean(tag.artist()).or_else(|| {
             tag.get_string(ItemKey::AlbumArtist).map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
         });
+    }
+    (title.unwrap_or(fallback_title), artist.or(fallback_artist).unwrap_or_else(|| "Unknown artist".into()))
+}
+
+fn extract(e: &Entry, covers: &CoverStore) -> Option<Track> {
+    let file = lofty::read_from_path(&e.path).ok()?;
+    let (title, artist) = names(&file, &e.path);
+    let tag = file.primary_tag().or_else(|| file.first_tag());
+    let (mut album, mut cover) = (None, None);
+    if let Some(tag) = tag {
         album = clean(tag.album());
         let pics = tag.pictures();
         let pic = pics.iter().find(|p| p.pic_type() == PictureType::CoverFront).or_else(|| pics.first());
@@ -231,8 +253,8 @@ fn extract(e: &Entry, covers: &CoverStore) -> Option<Track> {
     let duration = file.properties().duration().as_millis() as i64;
     Some(Track::new(
         path_str(&e.path),
-        title.unwrap_or(fallback_title),
-        artist.or(fallback_artist).unwrap_or_else(|| "Unknown artist".into()),
+        title,
+        artist,
         album.unwrap_or_default(),
         duration,
         cover,

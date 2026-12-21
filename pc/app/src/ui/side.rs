@@ -112,6 +112,10 @@ impl App {
                             ui.close();
                         }
                     }
+                    if probe::button(ui, "Fix metadata…").clicked() {
+                        actions.push(Action::FixPlaylist(id.clone()));
+                        ui.close();
+                    }
                     if kind == ViewKind::Folder && !id.ends_with(UNSORTED_SUFFIX) && probe::button(ui, "Show in folder").clicked() {
                         let _ = std::process::Command::new("explorer").arg(&id).spawn();
                         ui.close();

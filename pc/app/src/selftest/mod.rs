@@ -11,6 +11,7 @@
 mod driver;
 pub mod monitor;
 pub mod fake_ytdlp;
+pub mod fake_mb;
 mod scenarios;
 
 pub use driver::{drive, names, watchdog};
@@ -64,6 +65,8 @@ pub enum Step {
     ClickAt(Target, f32),
     DoubleClick(Target),
     RightClick(Target),
+    /// A click with Ctrl / Shift held.
+    ClickWith(Target, Modifiers),
     Hover(Target),
     Drag(Target, Target),
     Scroll(Target, f32),
@@ -80,6 +83,9 @@ pub enum Step {
     /// Moves the app's clock forward.
     Advance(Duration),
     Shot(String),
+    /// A picture of another window of the app, by its title, taken through Windows (eframe has no
+    /// screenshots of immediate viewports: the mini player).
+    ShotOf(String, String),
     /// Resizes the window (inner size, in points) and waits until the app has the new size.
     Resize(f32, f32),
 }
@@ -143,6 +149,7 @@ impl Runner {
     pub fn new(name: &str) -> Option<Runner> {
         // A copied profile never asks the real phone for requests by itself: the scenarios that
         // test it turn it on.
+        crate::app::window::NO_FOCUS.store(true, std::sync::atomic::Ordering::Relaxed);
         crate::phone_sync::POLLING.store(false, std::sync::atomic::Ordering::Relaxed);
         let scenario = scenarios::ALL.iter().find(|s| s.name == name)?;
         let dir = out_dir(name);
@@ -171,6 +178,11 @@ impl Runner {
 
     /// Scenarios that start the real Windows media controls (others leave the system's media
     /// overlay alone).
+    /// Only the tray scenario puts its (real) icon in the notification area.
+    pub fn wants_icon(&self) -> bool {
+        self.scenario.name == "tray"
+    }
+
     pub fn wants_media(&self) -> bool {
         self.scenario.name == "media-panel-live"
     }
@@ -253,6 +265,8 @@ impl Runner {
             return;
         }
         if self.closing {
+            // A real end, not "keep playing in the notification area".
+            app.quitting = true;
             if self.shots_pending.load(Ordering::SeqCst) == 0 {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
@@ -324,7 +338,7 @@ impl Runner {
                 }
             }
         };
-        let is_click = matches!(step, Step::Click(_) | Step::ClickAt(..) | Step::DoubleClick(_) | Step::RightClick(_));
+        let is_click = matches!(step, Step::Click(_) | Step::ClickAt(..) | Step::DoubleClick(_) | Step::RightClick(_) | Step::ClickWith(..));
         if is_click && self.last_click.elapsed() < Duration::from_millis(400) {
             return Ok(Some(step));
         }
@@ -354,6 +368,15 @@ impl Runner {
                 let r = find!(name, step);
                 self.say(&format!("double-click “{name}”"));
                 self.click(r.center(), PointerButton::Primary, 2);
+            }
+            Step::ClickWith(ref target, mut modifiers) => {
+                let name = target.resolve(app);
+                let r = find!(name, step);
+                modifiers.command |= modifiers.ctrl;
+                self.say(&format!("click “{name}” with {modifiers:?}"));
+                self.pending.push_back(vec![Event::ModifiersChanged(modifiers)]);
+                self.click(r.center(), PointerButton::Primary, 1);
+                self.pending.push_back(vec![Event::ModifiersChanged(Modifiers::NONE)]);
             }
             Step::RightClick(ref target) => {
                 let name = target.resolve(app);
@@ -493,6 +516,13 @@ impl Runner {
                 // read a 0-pixel frame back. Wait for it.
                 let _ = name;
                 return Ok(Some(step));
+            }
+            Step::ShotOf(name, title) => {
+                self.shot_no += 1;
+                let file = self.dir.join(format!("{:02}-{name}.png", self.shot_no));
+                self.say(&format!("screenshot {}", file.display()));
+                let img = crate::tray::capture(&title).ok_or_else(|| format!("no picture of the window “{title}”"))?;
+                img.save(&file).map_err(|e| e.to_string())?;
             }
             Step::Shot(name) => {
                 self.shot_no += 1;

@@ -283,14 +283,14 @@ pub(super) fn backup(app: &App) -> Result<Vec<Step>, String> {
     let k2 = key.clone();
     v.push(check("the file is a backup with the like and the playlist", move |a| {
         let o: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(a.dir.join("backup-test.json")).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
-        ensure(o["format"] == "mediadrop-music-backup" && o["version"] == 1, || "wrong format".into())?;
+        ensure(o["format"] == "mediadrop-music-backup" && o["version"] == 2 && o["liked_at"][&k2].as_i64().is_some_and(|t| t > 0), || "wrong format".into())?;
         ensure(o["liked"].as_array().is_some_and(|l| l.iter().any(|x| x == k2.as_str())), || "like missing".into())?;
         ensure(o["playlists"].as_array().is_some_and(|l| l.iter().any(|p| p["name"] == "Backup mix")), || "playlist missing".into())
     }));
     v.push(shot("saved"));
     let p3 = path.clone();
-    v.push(setup("a new computer: no likes, no playlists", move |a| {
-        a.prefs.liked.clear();
+    v.push(setup("the like and the playlist are removed (dated, as by the user)", move |a| {
+        a.prefs.set_liked(vec![]);
         let ids: Vec<String> = a.users.all.iter().map(|p| p.id.clone()).collect();
         ids.iter().for_each(|id| a.users.delete(id));
         a.invalidate();

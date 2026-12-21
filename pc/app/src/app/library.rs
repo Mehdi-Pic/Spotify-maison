@@ -114,28 +114,43 @@ impl App {
 
     // ---- Deleting a file ---------------------------------------------------------------------------
 
-    /// Moves the file to the recycle bin and forgets it.
-    pub fn delete_file(&mut self, path: &str) {
-        let title = self.track(path).map(|t| t.title.clone()).unwrap_or_else(|| path.to_string());
-        let key = self.track(path).map(|t| t.key.clone());
-        let res = if std::path::Path::new(path).exists() { crate::tools::to_recycle_bin(std::path::Path::new(path)) } else { Ok(()) };
-        match res {
-            Err(e) => self.toast(format!("Couldn't delete {title}: {e}")),
-            Ok(()) => {
+    /// Moves the files to the recycle bin and forgets them.
+    pub fn delete_files(&mut self, paths: &[String]) {
+        let (mut done, mut failed): (Vec<(String, String, Option<String>)>, Vec<String>) = (vec![], vec![]);
+        for path in paths {
+            let title = self.track(path).map(|t| t.title.clone()).unwrap_or_else(|| path.clone());
+            let file = std::path::Path::new(path);
+            match if file.exists() { crate::tools::to_recycle_bin(file) } else { Ok(()) } {
+                Ok(()) => done.push((path.clone(), title, self.track(path).map(|t| t.key.clone()))),
+                Err(e) => failed.push(format!("{title}: {e}")),
+            }
+        }
+        if !done.is_empty() {
+            let gone: HashSet<String> = done.iter().map(|d| d.0.clone()).collect();
+            let next = self.lib.without(&gone);
+            for (path, _, key) in &done {
                 self.player.remove_path(path);
                 if let Some(k) = key {
-                    marks::forget(&self.lib, &mut self.prefs, path, &k);
-                    self.prefs_changed();
+                    // Against the library without them: two copies of a song may go together.
+                    marks::forget(&next, &mut self.prefs, path, k);
                 }
-                self.deleted.insert(path.to_string());
+                self.selected.remove(path);
                 crate::tools::record_deletion(&self.lib.root, path);
-                let next = self.lib.without(&HashSet::from([path.to_string()]));
-                let _ = scanner::write_cache(&self.dir.join("library.json"), &next);
-                self.lib = Arc::new(next);
-                self.player.lib = self.lib.clone();
-                self.invalidate();
-                self.toast(format!("Deleted {title}"));
             }
+            self.prefs_changed();
+            self.deleted.extend(gone);
+            let _ = scanner::write_cache(&self.dir.join("library.json"), &next);
+            self.lib = Arc::new(next);
+            self.player.lib = self.lib.clone();
+            self.invalidate();
+        }
+        if !failed.is_empty() {
+            let kept = if failed.len() > 1 { format!(" (and {} more)", failed.len() - 1) } else { String::new() };
+            self.toast(format!("Couldn't delete {}{kept}", failed[0]));
+        } else if let [(_, title, _)] = &done[..] {
+            self.toast(format!("Deleted {title}"));
+        } else {
+            self.toast(format!("Deleted {} songs", done.len()));
         }
     }
 }

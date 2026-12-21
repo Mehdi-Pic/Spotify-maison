@@ -17,7 +17,7 @@ pub(super) fn playback(app: &App) -> Result<Vec<Step>, String> {
     v.push(Step::Click(t(row(&s[0]))));
     v.push(check("a single click only selects", {
         let p0 = p0.clone();
-        move |a| ensure(a.selected.as_deref() == Some(p0.as_str()) && a.player.current_path() != Some(p0.as_str()), || "selected or playing wrong".into())
+        move |a| ensure(a.selected.len() == 1 && a.selected.contains(&p0) && a.player.current_path() != Some(p0.as_str()), || "selected or playing wrong".into())
     }));
     v.push(Step::DoubleClick(t(row(&s[0]))));
     v.push(wait_for(format!("“{}” plays", s[0].title), 15, plays(&p0)));

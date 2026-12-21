@@ -396,7 +396,7 @@ mod tests {
         let sorts = Default::default();
         let liked = vec!["C:\\m\\c.mp3".to_string()];
         let b = Base { lib: &lib, liked: &liked, hidden: Arc::new(HashSet::new()), show_hidden: true, sorts: &sorts };
-        let users = vec![UserPlaylist { id: "u:1".into(), name: "Mine".into(), keys: vec![lib.tracks["C:\\m\\c.mp3"].key.clone()], created: 0 }];
+        let users = vec![UserPlaylist { id: "u:1".into(), name: "Mine".into(), keys: vec![lib.tracks["C:\\m\\c.mp3"].key.clone()], created: 0, modified: 0 }];
         let plays: HashMap<String, i64> = [(lib.tracks["C:\\m\\d.mp3"].key.clone(), 3), (lib.tracks["C:\\m\\Road\\a.mp3"].key.clone(), 5)].into();
         let pl = build_playlists(&b, &users, &plays);
         let ids: Vec<&str> = pl.iter().map(|p| p.id.as_str()).collect();

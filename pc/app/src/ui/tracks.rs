@@ -94,6 +94,17 @@ pub fn table(app: &mut App, ui: &mut Ui, rows: &[Track], tc: &TableCtx, actions:
     let hidden = app.d.hidden.clone();
     let liked = app.d.liked.clone();
 
+    // Ctrl+A selects the page's rows, Escape clears (not while typing or under a dialog).
+    let paths = || rows.iter().map(|t| t.path.clone()).collect::<Vec<_>>();
+    if !ui.ctx().egui_wants_keyboard_input() && app.dialog.is_none() && !app.dl.open && !app.fix.open {
+        if ui.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::A)) {
+            actions.push(Action::SelectAll(paths()));
+        }
+        if !app.selected.is_empty() && !egui::Popup::is_any_open(ui.ctx()) && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+            app.clear_selection();
+        }
+    }
+
     // Rows: drawn as one tall area; only the visible part is laid out by the parent scroll area.
     let total_h = rows.len() as f32 * ROW_H;
     let (area, _) = ui.allocate_exact_size(vec2(width, total_h), Sense::hover());
@@ -108,7 +119,7 @@ pub fn table(app: &mut App, ui: &mut Ui, rows: &[Track], tc: &TableCtx, actions:
         probe::label(ui, &resp, egui::Role::Button, &format!("{} — {}", t.title, t.artist));
         let is_hidden = hidden.contains(&t.path);
         let is_current = current.as_deref() == Some(t.path.as_str());
-        let selected = app.selected.as_deref() == Some(t.path.as_str());
+        let selected = app.selected.contains(&t.path);
         // The pointer over the row (its play and like buttons sit on top and take the hover).
         let hovered = ui.rect_contains_pointer(rect) || resp.context_menu_opened();
         if selected {
@@ -218,7 +229,8 @@ pub fn table(app: &mut App, ui: &mut Ui, rows: &[Track], tc: &TableCtx, actions:
         }
 
         if resp.clicked() {
-            actions.push(Action::Select(t.path.clone()));
+            let m = ui.input(|i| i.modifiers);
+            actions.push(Action::Select(paths(), t.path.clone(), m.command, m.shift));
         }
         if resp.double_clicked() {
             actions.push(Action::PlayRows(rows.to_vec(), i, tc.from.to_string()));
@@ -243,11 +255,73 @@ pub fn table(app: &mut App, ui: &mut Ui, rows: &[Track], tc: &TableCtx, actions:
                 actions.push(Action::MoveInPlaylist(pid.to_string(), (*from).clone(), t.key.clone()));
             }
         }
-        let liked_now = is_liked;
+        // A right-click outside the selection is about that row alone.
+        if resp.secondary_clicked() && !selected {
+            actions.push(Action::Select(vec![], t.path.clone(), false, false));
+        }
         resp.context_menu(|ui| {
-            track_menu(app, ui, t, liked_now, is_hidden, tc.user_playlist, actions);
+            if selected && app.selected.len() > 1 {
+                let picked: Vec<&Track> = rows.iter().filter(|t| app.selected.contains(&t.path)).collect();
+                if picked.len() > 1 {
+                    selection_menu(app, ui, &picked, tc.user_playlist, actions);
+                    return;
+                }
+            }
+            track_menu(app, ui, t, is_liked, is_hidden, tc.user_playlist, actions);
         });
     }
+}
+
+fn add_to_playlist(app: &App, ui: &mut Ui, paths: &[String], actions: &mut Vec<Action>) {
+    let sub = ui.menu_button("Add to playlist", |ui| {
+        if probe::button(ui, "+ New playlist…").clicked() {
+            actions.push(Action::NewPlaylistWith(paths.to_vec()));
+            ui.close();
+        }
+        ui.separator();
+        egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+            for p in &app.users.all {
+                let b = ui.button(&p.name);
+                probe::record(ui, &format!("Add to {}", p.name), b.rect);
+                if b.clicked() {
+                    actions.push(Action::AddTo(p.id.clone(), paths.to_vec()));
+                    ui.close();
+                }
+            }
+        });
+    });
+    probe::record(ui, "Add to playlist", sub.response.rect);
+}
+
+/// The right-click menu of several selected rows (in the page's order).
+fn selection_menu(app: &App, ui: &mut Ui, picked: &[&Track], user_playlist: Option<&str>, actions: &mut Vec<Action>) {
+    let paths: Vec<String> = picked.iter().map(|t| t.path.clone()).collect();
+    let n = paths.len();
+    ui.set_min_width(220.0);
+    probe::text(ui, egui::RichText::new(format!("{n} songs selected")).strong());
+    ui.separator();
+    let mut item = |ui: &mut Ui, text: egui::RichText, a: &dyn Fn() -> Action| {
+        if probe::button(ui, text).clicked() {
+            actions.push(a());
+            ui.close();
+        }
+    };
+    item(ui, "Play next".into(), &|| Action::PlayNext(paths.clone()));
+    item(ui, "Add to queue".into(), &|| Action::AddToQueue(paths.clone()));
+    let mut added = vec![];
+    add_to_playlist(app, ui, &paths, &mut added);
+    if let Some(pid) = user_playlist {
+        item(ui, "Remove from this playlist".into(), &|| Action::RemoveFrom(pid.to_string(), paths.clone()));
+    }
+    let all_liked = paths.iter().all(|p| app.d.liked.contains(p));
+    item(ui, if all_liked { "Remove from Liked Songs" } else { "Add to Liked Songs" }.into(), &|| Action::SetLiked(paths.clone(), !all_liked));
+    ui.separator();
+    item(ui, "Fix metadata…".into(), &|| Action::FixMeta(paths.clone(), format!("{n} selected songs")));
+    ui.separator();
+    let all_hidden = paths.iter().all(|p| app.d.hidden.contains(p));
+    item(ui, if all_hidden { "Show songs" } else { "Hide songs" }.into(), &|| Action::SetHidden(paths.clone(), !all_hidden));
+    item(ui, egui::RichText::new(format!("Delete {n} files…")).color(theme::DANGER), &|| Action::AskDelete(paths.clone()));
+    actions.append(&mut added);
 }
 
 /// The right-click menu of a song (mirrors the phone's track menu).
@@ -257,35 +331,18 @@ pub fn track_menu(app: &App, ui: &mut Ui, t: &Track, liked: bool, hidden: bool, 
     ui.label(egui::RichText::new(&t.artist).color(theme::TEXT_DIM).small());
     ui.separator();
     if probe::button(ui, "Play next").clicked() {
-        actions.push(Action::PlayNext(t.path.clone()));
+        actions.push(Action::PlayNext(vec![t.path.clone()]));
         ui.close();
     }
     if probe::button(ui, "Add to queue").clicked() {
-        actions.push(Action::AddToQueue(t.path.clone()));
+        actions.push(Action::AddToQueue(vec![t.path.clone()]));
         ui.close();
     }
-    let sub = ui.menu_button("Add to playlist", |ui| {
-        if probe::button(ui, "+ New playlist…").clicked() {
-            actions.push(Action::NewPlaylistWith(vec![t.path.clone()]));
-            ui.close();
-        }
-        ui.separator();
-        egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
-            for p in &app.users.all {
-                let b = ui.button(&p.name);
-                probe::record(ui, &format!("Add to {}", p.name), b.rect);
-                if b.clicked() {
-                    actions.push(Action::AddTo(p.id.clone(), vec![t.path.clone()]));
-                    ui.close();
-                }
-            }
-        });
-    });
-    probe::record(ui, "Add to playlist", sub.response.rect);
+    add_to_playlist(app, ui, std::slice::from_ref(&t.path), actions);
     if let Some(pid) = user_playlist
         && probe::button(ui, "Remove from this playlist").clicked()
     {
-        actions.push(Action::RemoveFrom(pid.to_string(), t.path.clone()));
+        actions.push(Action::RemoveFrom(pid.to_string(), vec![t.path.clone()]));
         ui.close();
     }
     if probe::button(ui, if liked { "Remove from Liked Songs" } else { "Add to Liked Songs" }).clicked() {
@@ -307,16 +364,20 @@ pub fn track_menu(app: &App, ui: &mut Ui, t: &Track, liked: bool, hidden: bool, 
         actions.push(Action::Reveal(t.path.clone()));
         ui.close();
     }
+    if probe::button(ui, "Fix metadata…").on_hover_text("Album, year, track number and cover from MusicBrainz; you check them before anything is written").clicked() {
+        actions.push(Action::FixMeta(vec![t.path.clone()], t.title.clone()));
+        ui.close();
+    }
     ui.separator();
     if probe::button(ui, if hidden { "Show song" } else { "Hide song" })
         .on_hover_text(if hidden { "Play and shuffle will pick it again" } else { "Play and shuffle will skip it" })
         .clicked()
     {
-        actions.push(Action::SetHidden(t.path.clone(), !hidden));
+        actions.push(Action::SetHidden(vec![t.path.clone()], !hidden));
         ui.close();
     }
     if probe::button(ui, egui::RichText::new("Delete file…").color(theme::DANGER)).clicked() {
-        actions.push(Action::AskDelete(t.path.clone()));
+        actions.push(Action::AskDelete(vec![t.path.clone()]));
         ui.close();
     }
 }

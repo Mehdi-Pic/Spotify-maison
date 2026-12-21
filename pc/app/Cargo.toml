@@ -17,6 +17,7 @@ souvlaki = "0.9"
 raw-window-handle = "0.6"
 lofty = "0.26"
 rfd = { version = "0.15", default-features = false }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_Security", "Win32_Graphics_Gdi"] }
 
 [dev-dependencies]
 egui_kittest = "0.38"

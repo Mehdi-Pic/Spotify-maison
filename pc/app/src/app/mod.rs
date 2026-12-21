@@ -1,12 +1,13 @@
 //! Application state and the actions the UI triggers.
 
 
-mod edits;
+pub mod edits;
 mod extras;
 mod library;
 mod nav;
 mod playing;
 mod recap;
+pub mod window;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -54,7 +55,7 @@ pub enum Dialog {
     CreatePlaylist { name: String, add: Vec<String> },
     RenamePlaylist { id: String, name: String },
     DeletePlaylist { id: String },
-    DeleteFile { path: String },
+    DeleteFiles { paths: Vec<String> },
 }
 
 enum ScanMsg {
@@ -108,7 +109,9 @@ pub struct App {
     pub sync_hint_seen: usize,
     pub dialog: Option<Dialog>,
     /// Selected row (path) on the current page.
-    pub selected: Option<String>,
+    /// The selected rows of the page (paths), and the row a Shift+click extends from.
+    pub selected: HashSet<String>,
+    pub anchor: Option<String>,
     pub ctx: egui::Context,
     prefs_dirty: bool,
     prefs_saved: Instant,
@@ -121,8 +124,18 @@ pub struct App {
     pub lyrics: crate::lyrics::LyricsPane,
     pub loud: crate::loudness::Loudness,
     /// Key of the song last sent to be measured.
-    norm_asked: String,
+    norm_asked: HashSet<String>,
     pub dl: crate::downloads::Downloads,
+    pub fix: crate::fixmeta::Fix,
+    /// The notification-area icon (None in the unit tests).
+    pub tray: Option<crate::tray::Tray>,
+    /// The big window is hidden (closed to the icon, or the mini player is showing).
+    pub window_hidden: bool,
+    pub mini_open: bool,
+    /// Where the mini player opened (its place while dragged is Windows' business).
+    pub mini_start: Option<[f32; 2]>,
+    /// The app is really ending (Quit), not hiding.
+    pub quitting: bool,
     pub phone: crate::phone_sync::PhoneSync,
     /// The window is too narrow for the full sidebar: it shows icons only (prefs unchanged).
     pub narrow: bool,
@@ -173,11 +186,12 @@ impl App {
         let mut app = App {
             lyrics: crate::lyrics::LyricsPane::new(dir.clone()),
             loud,
-            norm_asked: String::new(),
+            norm_asked: HashSet::new(),
             phone: crate::phone_sync::PhoneSync::new(ctx.clone()),
             narrow: false,
             now_cover: None,
             dl: crate::downloads::Downloads::new(ctx.clone(), dir.join("cache").join("download")),
+            fix: crate::fixmeta::Fix::new(ctx.clone(), &dir),
             pending_adds: Vec::new(),
             file_tx,
             file_rx,
@@ -208,7 +222,8 @@ impl App {
             sync_hint: None,
             sync_hint_seen: 0,
             dialog: None,
-            selected: None,
+            selected: HashSet::new(),
+            anchor: None,
             ctx,
             prefs_dirty: false,
             prefs_saved: Instant::now(),
@@ -216,6 +231,11 @@ impl App {
             stats_period: None,
             stats_version: 0,
             recap: None,
+            tray: None,
+            window_hidden: false,
+            mini_open: false,
+            mini_start: None,
+            quitting: false,
         };
         app.rebuild();
         // The last queue comes back, paused.
@@ -244,6 +264,9 @@ impl App {
         let playlists = view::build_playlists(&base, &self.users.all, &plays);
         let artists = view::build_artists(&base);
         let albums = view::build_albums(&base);
+        self.player.album_follows = albums.iter().flat_map(|a| a.tracks.windows(2).map(|w| (w[0].key.clone(), w[1].key.clone()))).collect();
+        // Also when only the crossfade setting or the albums changed.
+        self.player.set_crossfade(self.prefs.crossfade_secs);
         self.d = Derived { liked, hidden, playlists, artists, albums };
     }
 

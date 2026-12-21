@@ -106,7 +106,7 @@ fn double_click_on_a_row_plays_the_page_from_that_song() {
 fn single_click_only_selects() {
     let mut h = harness();
     click_title(&mut h, "Gamma — Artist C", 1);
-    assert_eq!(Some(path("Gamma")), h.state().selected);
+    assert_eq!(std::collections::HashSet::from([path("Gamma")]), h.state().selected);
     assert!(h.state().player.queue.is_empty());
 }
 
@@ -188,4 +188,30 @@ fn album_link_in_a_row_opens_the_album() {
     h.run_steps(2);
     assert_eq!(&Route::Playlist("album:album".into()), h.state().route());
     assert!(h.state().player.queue.is_empty(), "a link does not play");
+}
+
+#[test]
+fn ctrl_shift_and_ctrl_a_select_rows() {
+    let mut h = harness();
+    let rows = [path("Alpha"), path("Beta"), path("Gamma")];
+    let a = h.state_mut();
+    let sel = |a: &App| {
+        let mut v: Vec<String> = a.selected.iter().cloned().collect();
+        v.sort();
+        v
+    };
+    a.select(&rows, &rows[2], false, false);
+    a.select(&rows, &rows[0], false, true);
+    assert_eq!(rows.to_vec(), sel(a), "upwards too");
+    a.select(&rows, &rows[1], false, true);
+    assert_eq!(rows[1..].to_vec(), sel(a), "a second Shift+click starts from the same row");
+    a.select(&rows, &rows[1], true, false);
+    assert_eq!(rows[2..].to_vec(), sel(a));
+    a.clear_selection();
+    h.key_press_modifiers(egui::Modifiers::CTRL | egui::Modifiers::COMMAND, egui::Key::A);
+    h.run_steps(2);
+    assert_eq!(rows.to_vec(), sel(h.state()));
+    h.key_press(egui::Key::Escape);
+    h.run_steps(2);
+    assert!(h.state().selected.is_empty());
 }
