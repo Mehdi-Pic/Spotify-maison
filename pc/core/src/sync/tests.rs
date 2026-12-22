@@ -523,3 +523,197 @@ fn a_sync_from_the_phone_leaves_many_deletions_for_the_pc() {
     assert!(phone.data.lock().unwrap().log.iter().any(|l| l.contains("not moved to the recycle bin")));
     phone.stop();
 }
+
+// ---- Albums and covers fixed on the PC ---------------------------------------------------------
+
+fn mp3(seed: u8) -> Vec<u8> {
+    let mut v = Vec::new();
+    for i in 0..190 {
+        let mut frame = vec![seed.wrapping_add(i as u8); 417];
+        frame[..4].copy_from_slice(&[0xFF, 0xFB, 0x90, 0x64]);
+        v.extend(frame);
+    }
+    v
+}
+
+fn picture(shade: u8) -> Vec<u8> {
+    let mut out = Vec::new();
+    image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(8, 8, image::Rgb([shade, 0, 0])))
+        .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Jpeg)
+        .unwrap();
+    out
+}
+
+fn add_song(root: &Path, rel: &str, title: &str, seed: u8) {
+    let p = root.join(rel);
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    std::fs::write(&p, crate::download::id3::retag(&mp3(seed), title, "The Police", "", Some(&picture(10)))).unwrap();
+    let old = std::time::UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+    std::fs::File::options().write(true).open(&p).unwrap().set_modified(old).unwrap();
+}
+
+/// The bytes after the ID3v2 tag.
+fn sound(p: &Path) -> Vec<u8> {
+    let b = std::fs::read(p).unwrap();
+    let n = if b.starts_with(b"ID3") { 10 + b[6..10].iter().fold(0usize, |n, x| n << 7 | *x as usize) } else { 0 };
+    b[n..].to_vec()
+}
+
+struct Tags {
+    pc: Pc,
+    phone: FakePhone,
+    data: PathBuf,
+}
+
+impl Tags {
+    fn new(dir: &Path) -> Tags {
+        let data = dir.join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        Tags { pc: Pc::new(&dir.join("pc")), phone: FakePhone::start(&dir.join("phone"), "777777", 0).unwrap(), data }
+    }
+
+    fn fix(&self, rel: &str, album: &str) {
+        let mut b = crate::fixmeta::Batch::start(&self.data).unwrap();
+        b.apply(&self.pc.root.join(rel), &crate::fixmeta::Edit::from_found(Some(album), Some(1978), Some(7), Some(&picture(200)))).unwrap();
+        assert_eq!(1, b.finish());
+        std::thread::sleep(Duration::from_millis(5)); // each fix has its own millisecond
+    }
+
+    fn sync(&mut self) -> (Plan, Report) {
+        let client = Client::new(self.phone.addr, &self.phone.code);
+        let list = parse_files(&client.files().unwrap());
+        let local = local_files(&self.pc.root);
+        let mut p = plan(&local, &list, &[]);
+        p.tags = tags::plan_tags(tags::revisions(&self.data, &self.pc.root), &self.pc.root, &local, &list, client.get_tags().unwrap().as_ref());
+        let (root, work) = (self.pc.root.clone(), self.pc.work.clone());
+        let r = run(&client, &root, &work, &p, &mut self.pc, &AtomicBool::new(false));
+        assert_eq!(None, r.error);
+        (p, r)
+    }
+
+    fn on_phone(&self, rel: &str) -> PathBuf {
+        self.phone.root().join(rel)
+    }
+
+    fn album(&self, rel: &str) -> String {
+        crate::fixmeta::read_info(&self.on_phone(rel)).unwrap().album
+    }
+}
+
+#[test]
+fn a_fix_reaches_the_phone_once_as_tags_only_and_an_undo_puts_the_file_back() {
+    let dir = temp("tags");
+    let mut t = Tags::new(&dir);
+    let rel = "Rock/Roxanne & Co + 1.mp3";
+    add_song(&t.pc.root, rel, "Roxanne", 1);
+    add_song(&t.phone.root(), rel, "Roxanne", 1);
+    let file = t.on_phone(rel);
+    let (before, mtime, key) = (std::fs::read(&file).unwrap(), file.metadata().unwrap().modified().unwrap(), crate::scanner::identity(&file));
+
+    let (p, _) = t.sync();
+    assert_eq!(tags::TagPlan::default(), p.tags, "nothing fixed, nothing to update");
+
+    t.fix(rel, "Outlandos d'Amour");
+    let (p, r) = t.sync();
+    assert_eq!(1, p.tags.updates.len());
+    assert_eq!("Outlandos d'Amour, 1978", p.tags.updates[0].what);
+    assert!(!p.is_empty() && p.send.is_empty() && p.bytes() == 0, "no song is sent");
+    assert_eq!(vec![rel], r.tagged);
+    assert!(r.summary().contains("album and cover updated on the phone for 1 song"), "{}", r.summary());
+    let info = crate::fixmeta::read_info(&file).unwrap();
+    assert_eq!(("Outlandos d'Amour", Some(1978), Some(7), Some(picture(200))), (info.album.as_str(), info.year, info.track_no, info.cover));
+    assert_eq!(sound(&t.pc.root.join(rel)), sound(&file));
+    assert_eq!(mp3(1), sound(&file), "the sound is byte for byte the same");
+    assert_eq!((key.clone(), mtime), (crate::scanner::identity(&file), file.metadata().unwrap().modified().unwrap()));
+
+    let (p, r) = t.sync();
+    assert!(p.is_empty() && r.tagged.is_empty(), "once is enough: {p:?}");
+
+    // A second fix, then its undo: back to the first one. Then the first is undone.
+    t.fix(rel, "Greatest Hits");
+    t.sync();
+    assert_eq!("Greatest Hits", t.album(rel));
+    crate::fixmeta::undo_last(&t.data).unwrap();
+    t.sync();
+    assert_eq!("Outlandos d'Amour", t.album(rel));
+    crate::fixmeta::undo_last(&t.data).unwrap();
+    let (p, r) = t.sync();
+    assert!(p.tags.updates[0].undo);
+    assert_eq!(1, r.tagged.len());
+    assert_eq!(before, std::fs::read(&file).unwrap(), "the phone's own old file");
+    assert!(t.sync().0.is_empty());
+}
+
+#[test]
+fn songs_from_either_side_take_part() {
+    let dir = temp("tags-both");
+    let mut t = Tags::new(&dir);
+    // Downloaded on the phone, copied here, fixed here, back on the phone.
+    add_song(&t.phone.root(), "Phone downloads/New.mp3", "New", 3);
+    t.sync();
+    t.fix("Phone downloads/New.mp3", "Zenyatta");
+    t.sync();
+    assert_eq!("Zenyatta", t.album("Phone downloads/New.mp3"));
+    // Fixed before its first trip: sent whole, noted by the phone, undone later.
+    add_song(&t.pc.root, "Here.mp3", "Here", 4);
+    t.fix("Here.mp3", "Synchronicity");
+    let (p, r) = t.sync();
+    assert_eq!((1, 0, 1), (p.send.len(), p.tags.updates.len(), p.tags.known.len()));
+    assert!(r.tagged.is_empty(), "the song came with its tags");
+    assert!(t.sync().0.is_empty());
+    crate::fixmeta::undo_last(&t.data).unwrap();
+    t.sync();
+    let info = crate::fixmeta::read_info(&t.on_phone("Here.mp3")).unwrap();
+    assert_eq!(("", None, None), (info.album.as_str(), info.year, info.track_no));
+    assert_eq!(Some(picture(10)), info.cover);
+}
+
+#[test]
+fn songs_that_cannot_change_now_wait_on_the_phone() {
+    let dir = temp("tags-wait");
+    let mut t = Tags::new(&dir);
+    for (i, rel) in ["cable.mp3", "playing.mp3", "free.mp3"].into_iter().enumerate() {
+        add_song(&t.pc.root, rel, rel, i as u8);
+        add_song(&t.phone.root(), rel, rel, i as u8);
+        t.fix(rel, "Regatta");
+    }
+    {
+        let mut d = t.phone.data.lock().unwrap();
+        d.not_ours = vec!["cable.mp3".into()];
+        d.playing = Some("playing.mp3".into());
+    }
+    let (_, r) = t.sync();
+    assert_eq!((vec!["free.mp3".to_string()], 2), (r.tagged.clone(), r.tags_waiting));
+    assert!(r.failed.is_empty() && r.tags_failed.is_empty());
+    assert!(r.summary().contains("2 songs waiting on the phone"), "{}", r.summary());
+    assert_eq!("", t.album("cable.mp3"));
+    // Not sent again while they wait.
+    let (p, r) = t.sync();
+    assert_eq!((0, 2), (p.tags.updates.len(), r.tags_waiting));
+    // Undone here before the phone could: it just drops it.
+    crate::fixmeta::undo_last(&t.data).unwrap(); // free.mp3
+    crate::fixmeta::undo_last(&t.data).unwrap(); // playing.mp3
+    t.sync();
+    assert_eq!(1, t.phone.data.lock().unwrap().apply_waiting());
+    assert_eq!(("Regatta", "", ""), (t.album("cable.mp3").as_str(), t.album("playing.mp3").as_str(), t.album("free.mp3").as_str()));
+    assert!(t.sync().0.is_empty());
+}
+
+#[test]
+fn another_song_or_an_old_phone_app_is_left_alone() {
+    let dir = temp("tags-old");
+    let mut t = Tags::new(&dir);
+    add_song(&t.pc.root, "a.mp3", "Roxanne", 1);
+    add_song(&t.phone.root(), "a.mp3", "Another song", 2);
+    let before = std::fs::read(t.on_phone("a.mp3")).unwrap();
+    t.fix("a.mp3", "Outlandos d'Amour");
+    t.phone.data.lock().unwrap().no_tags = true;
+    let (p, r) = t.sync();
+    assert_eq!((0, 1), (p.tags.updates.len(), r.tags_old_app));
+    assert!(r.summary().contains("update the phone app"), "{}", r.summary());
+    assert!(r.pc_gained.is_some(), "the rest of the sync is done");
+    t.phone.data.lock().unwrap().no_tags = false;
+    let (_, r) = t.sync();
+    assert_eq!("the phone has another song under this name", r.tags_failed[0].1);
+    assert_eq!(before, std::fs::read(t.on_phone("a.mp3")).unwrap());
+}

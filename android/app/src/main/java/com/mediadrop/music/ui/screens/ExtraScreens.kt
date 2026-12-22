@@ -29,6 +29,7 @@ import androidx.compose.material.icons.rounded.Wifi
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -55,6 +56,7 @@ import com.mediadrop.music.data.StatsData
 import com.mediadrop.music.data.Track
 import com.mediadrop.music.data.Stats
 import com.mediadrop.music.sync.SyncServer
+import com.mediadrop.music.sync.TagFixer
 import com.mediadrop.music.ui.WrappedState
 import com.mediadrop.music.ui.components.CoverImage
 import com.mediadrop.music.ui.theme.Accent
@@ -371,6 +373,8 @@ fun StatsScreen(
 fun WifiSyncScreen(
     status: SyncServer.Status,
     pairedWith: String?,
+    pendingTags: TagFixer.Pending,
+    onAllowTags: () -> Unit,
     onStart: () -> Unit,
     onStop: () -> Unit,
     onAskPc: () -> Unit,
@@ -417,6 +421,28 @@ fun WifiSyncScreen(
                 }
             }
         }
+        if (pendingTags.songs > 0) item {
+            Card(Modifier.padding(start = 16.dp, end = 16.dp, bottom = 16.dp).fillMaxWidth()) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    fun songs(n: Int) = "$n ${if (n == 1) "song" else "songs"}"
+                    if (pendingTags.writing) {
+                        Text("Updating albums and covers: ${songs(pendingTags.songs)} left", style = MaterialTheme.typography.titleSmall)
+                        LinearProgressIndicator(Modifier.fillMaxWidth(), color = Accent, trackColor = Surface2)
+                    } else Text("New album and cover waiting: ${songs(pendingTags.songs)}", style = MaterialTheme.typography.titleSmall)
+                    if (!pendingTags.writing) Text(
+                        if (pendingTags.toAllow > 0)
+                            "Fixed on the PC. Android asks you once before the app may change ${songs(pendingTags.toAllow)} it did not save itself. The sound, title and artist stay the same."
+                        else "Fixed on the PC. In the player for now: updated when another song plays.",
+                        color = TextSecondary, style = MaterialTheme.typography.bodySmall,
+                    )
+                    if (pendingTags.toAllow > 0) Button(
+                        onClick = onAllowTags,
+                        colors = ButtonDefaults.buttonColors(containerColor = Accent, contentColor = Color.Black),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) { Text("Update ${songs(pendingTags.toAllow)}") }
+                }
+            }
+        }
         item {
             Card(Modifier.padding(horizontal = 16.dp).fillMaxWidth()) {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -451,6 +477,7 @@ fun WifiSyncScreen(
                                 "• Songs only on the PC are sent to the phone.\n" +
                                 "• Songs downloaded on the phone are copied to the PC.\n" +
                                 "• Songs deleted in the app go to the PC's recycle bin.\n" +
+                                "• Albums and covers fixed on the PC are updated here (only those, not the sound).\n" +
                                 "• Likes, playlists and listening stats are merged both ways. The last change wins: an un-like or a deleted playlist carries over too, and a playlist changed on both sides keeps its latest version.",
                         color = TextSecondary, style = MaterialTheme.typography.bodySmall,
                     )

@@ -20,9 +20,9 @@ mod window;
 use extras::{backup, download, download_live, lyrics, normalize};
 use library::{likes_menu, persist_1, persist_2, playlists, search};
 use playing::{media_keys, media_panel_live, playback, queue_edit, sleep, stats};
-use sync::{sync, sync_from_phone, sync_from_phone_real_live, sync_real_live, sync_send, sync_send_real_live};
-use extras::{audio_live, download_real_live, empty};
-use fixmeta::fix_metadata;
+use sync::{sync, sync_from_phone, sync_late_album, sync_from_phone_real_live, sync_real_live, sync_send, sync_tags, sync_send_real_live};
+use extras::{audio_live, download_album_live, download_real_live, empty};
+use fixmeta::{download_album, fix_metadata};
 use crossfade::{crossfade, crossfade_live};
 use select::multi_select;
 use window::tray_scenario;
@@ -38,6 +38,7 @@ pub static ALL: &[Scenario] = &[
     Scenario { name: "search", about: "type a search, open an artist, then an album", build: search },
     Scenario { name: "media-panel-live", about: "the real Windows media panel: our session, its song and state, and its pause / play / next", build: media_panel_live },
     Scenario { name: "audio-live", about: "sound reaches the output device (Windows' peak meter, at 3 %), and normalization scales it", build: audio_live },
+    Scenario { name: "download-album-live", about: "a real download of a Creative Commons song MusicBrainz knows: its album, year and cover are written", build: download_album_live },
     Scenario { name: "download-real-live", about: "a real download through the dialog (real yt-dlp, a Creative Commons video): file, tags, square cover, library, playback", build: download_real_live },
     Scenario { name: "media-keys", about: "media key events: play/pause, next, previous, seek, stop", build: media_keys },
     Scenario { name: "home-history", about: "with listening history, Home shows Recently played and Most played", build: home_history },
@@ -46,16 +47,19 @@ pub static ALL: &[Scenario] = &[
     Scenario { name: "lyrics", about: "synced lyrics: click a line to play from it, the view follows; none and plain", build: lyrics },
     Scenario { name: "normalize", about: "a loud song is measured and turned down; the Settings switch", build: normalize },
     Scenario { name: "download", about: "download from a link (stand-in yt-dlp), duplicates, playlists, failure, retry, cancel, missing yt-dlp", build: download },
+    Scenario { name: "download-album", about: "album and cover looked up while a song downloads (stand-in MusicBrainz): written before it enters the library, later when MusicBrainz is overloaded, never when doubtful or switched off", build: download_album },
     Scenario { name: "download-live", about: "(needs the internet, not in `all`) search YouTube Music by name, pick another result", build: download_live },
     Scenario { name: "backup", about: "save a backup, restore it on an empty profile, twice, and a wrong file", build: backup },
     Scenario { name: "sync", about: "sync with a stand-in phone (SyncServer.kt's protocol): discovery, wrong code, preview, files both ways, deletions, likes and playlists, again, lost connection", build: sync },
     Scenario { name: "empty", about: "empty and error states: missing music folder, empty folder, empty playlists, no results, empty queue", build: empty },
+    Scenario { name: "sync-tags", about: "albums and covers fixed here reach the stand-in phone: an old phone app, the preview, songs that wait, an undo, and a sync started by the phone", build: sync_tags },
     Scenario { name: "sync-send", about: "a song dropped in the music folder and one downloaded in the app: the hint, the preview, sent to the stand-in phone into the same folders", build: sync_send },
     Scenario { name: "crossfade", about: "the setting; the next song takes over that long before the end; pause, skip and repeat one around it; listened time counted once", build: crossfade },
     Scenario { name: "crossfade-live", about: "two steady tones at 2 %: the level Windows reads during a crossfade, each with its own gain, and no gap with the crossfade off", build: crossfade_live },
     Scenario { name: "multi-select", about: "Ctrl / Shift+click and Ctrl+A in a song table; the menu acts on the selection: queue, playlist, like, hide, fix metadata, one confirmation to delete", build: multi_select },
     Scenario { name: "tray", about: "closing keeps playing (no window left), the icon's menu through Windows, a second launch shows the window, the mini player on top and its place remembered, the setting", build: tray_scenario },
     Scenario { name: "fix-metadata", about: "album, year, track and cover from a stand-in MusicBrainz: one song from its menu, the whole library from Settings, review and ticks, undo twice, cancel from a playlist", build: fix_metadata },
+    Scenario { name: "sync-late-album", about: "a song comes from the phone without its album: this PC finds it by itself (stand-in MusicBrainz), the next sync gives it to the phone, and the one after has nothing to do", build: sync_late_album },
     Scenario { name: "sync-from-phone", about: "a sync with the code pairs the stand-in phone; its “Sync with PC now” then starts a sync the app runs by itself; Forget stops it", build: sync_from_phone },
     Scenario { name: "sync-from-phone-real-live", about: "the real phone: dry check, a sync with the code pairs it, then its “Sync with PC now” (pressed on the phone) sends one test song; stops if anything real would move", build: sync_from_phone_real_live },
     Scenario { name: "sync-real-live", about: "the real phone over Wi-Fi (code in MEDIADROP_PHONE_CODE, found by itself) up to the preview, then Cancel: nothing is synced", build: sync_real_live },

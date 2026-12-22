@@ -36,6 +36,9 @@ const MB_GAP: Duration = Duration::from_millis(1_100);
 /// Where the lookups go (the self-test points these at a local stand-in).
 pub static MB_BASE: Mutex<Option<String>> = Mutex::new(None);
 pub static CAA_BASE: Mutex<Option<String>> = Mutex::new(None);
+/// Keeps MusicBrainz's answers in this folder and reads them from it (the dry run: rules can
+/// then be tried again without asking again).
+pub static CACHE: Mutex<Option<PathBuf>> = Mutex::new(None);
 static LAST_MB: Mutex<Option<Instant>> = Mutex::new(None);
 
 fn mb_base() -> String {
@@ -63,6 +66,8 @@ pub struct Found {
     pub track_no: Option<u32>,
     pub release: String,
     pub group: String,
+    /// Why this may not be the song's own record; None when it surely is.
+    pub doubt: Option<String>,
 }
 
 // ---- Reading ---------------------------------------------------------------------------------
@@ -88,22 +93,35 @@ pub fn read_info(path: &Path) -> Result<Info, String> {
 // ---- Matching --------------------------------------------------------------------------------
 
 fn same_title(a: &str, b: &str) -> bool {
-    let (a, b) = (base_title(a), base_title(b));
+    let bare = |t: &str| {
+        let t = base_title(t);
+        t.strip_prefix("the ").map(str::to_string).unwrap_or(t)
+    };
+    let (a, b) = (bare(a), bare(b));
     !a.is_empty() && a == b
 }
 
+/// Normalised, without a leading "The": some files say "Black Eyed Peas".
+fn artist_name(a: &str) -> String {
+    let n = normalize(a);
+    n.strip_prefix("the ").map(str::to_string).unwrap_or(n)
+}
+
 /// The file's first artist is one of the credited artists (or the whole credit reads the same).
+/// A name with a comma ("Tyler, The Creator") is known by the start of the file's artists.
 fn same_artist(file_artist: &str, credit: &Value) -> bool {
     let names: Vec<String> = credit
         .as_array()
-        .map(|a| a.iter().filter_map(|c| c["name"].as_str().or(c["artist"]["name"].as_str())).map(normalize).collect())
+        .map(|a| a.iter().filter_map(|c| c["name"].as_str().or(c["artist"]["name"].as_str())).map(artist_name).collect())
         .unwrap_or_default();
     let joined: String = credit
         .as_array()
         .map(|a| a.iter().map(|c| format!("{}{}", c["name"].as_str().unwrap_or(""), c["joinphrase"].as_str().unwrap_or(""))).collect())
         .unwrap_or_default();
-    let Some(first) = split_artists(file_artist).first().map(|a| normalize(a)) else { return false };
-    !first.is_empty() && (names.contains(&first) || normalize(&joined) == normalize(file_artist))
+    let Some(first) = split_artists(file_artist).first().map(|a| artist_name(a)) else { return false };
+    let whole = artist_name(file_artist);
+    let starts = |n: &String| n.len() > first.len() && whole.strip_prefix(n.as_str()).is_some_and(|rest| rest.is_empty() || rest.starts_with(' '));
+    !first.is_empty() && (names.iter().any(|n| *n == first || starts(n)) || artist_name(&joined) == whole)
 }
 
 /// Release groups that are not the song's own record.
@@ -122,89 +140,188 @@ fn credits_any(file_artist: &str, credit: &Value) -> bool {
     split_artists(file_artist).iter().any(|a| same_artist(a, credit))
 }
 
+/// A record of several artists, one of them not on the song.
+fn shared(file_artist: &str, credit: &Value) -> bool {
+    let whole = format!(" {} ", normalize(file_artist));
+    let on_song = |c: &Value| c["name"].as_str().is_none_or(|n| whole.contains(&format!(" {} ", artist_name(n))));
+    credit.as_array().is_some_and(|a| a.len() > 1 && !a.iter().all(on_song))
+}
+
 fn year_of(date: &str) -> Option<u16> {
     date.get(..4).and_then(|y| y.parse().ok()).filter(|y| *y > 1000)
 }
 
-/// The best release among MusicBrainz's answer to a recording search, or None when nothing is a
-/// sure match: same title and first artist (normalised), length within [`MAX_LENGTH_GAP_MS`],
-/// an official album (else EP, else single) that is not a compilation, live or remix record;
-/// the earliest such release wins, and the year is the earliest of its release group.
-pub fn choose(title: &str, artist: &str, duration_ms: i64, answer: &Value) -> Option<Found> {
-    struct Cand {
-        rank: u8,
-        date: String,
-        found: Found,
+/// A song this much later (years) than its first release is on a reissue or a later record.
+const LATE_YEARS: u16 = 1;
+
+/// A release group (an album in all its editions) holding the song.
+struct Group {
+    id: String,
+    /// Title, id and date of its earliest edition; a date without its day or month comes last in
+    /// its year ("2021-99-99").
+    album: String,
+    release: String,
+    date: String,
+    /// 0 album, 1 EP, 2 single, 3 soundtrack.
+    kind: u8,
+    /// 0: the song's artist; 1: another artist of the song; 2: someone else.
+    credit: u8,
+    by: String,
+    official: bool,
+    /// (title, id, date) of the editions seen.
+    editions: Vec<(String, String, String)>,
+    /// (release date, disc, track on the disc).
+    tracks: Vec<(String, u64, u32)>,
+}
+
+fn names(credit: &Value) -> String {
+    credit.as_array().map(|a| a.iter().filter_map(|c| c["name"].as_str()).collect::<Vec<_>>().join(", ")).unwrap_or_default()
+}
+
+/// The same song, whatever its length, and not another version of it.
+fn same_song(title: &str, artist: &str, rec: &Value, medley: bool) -> bool {
+    let mut name = rec["title"].as_str().unwrap_or("");
+    // An album may run it into the next piece: "Enjoy the Silence / Interlude #2".
+    if medley && !title.contains(" / ") {
+        name = name.split(" / ").next().unwrap_or(name);
     }
-    let mut cands: Vec<Cand> = Vec::new();
-    let mut group_years: std::collections::HashMap<String, u16> = std::collections::HashMap::new();
-    for rec in answer["recordings"].as_array().into_iter().flatten() {
-        let Some(len) = rec["length"].as_i64() else { continue };
-        if (len - duration_ms).abs() > MAX_LENGTH_GAP_MS
-            || !same_title(rec["title"].as_str().unwrap_or(""), title)
-            || !same_artist(artist, &rec["artist-credit"])
-            || other_version(title, rec["title"].as_str().unwrap_or(""))
-            || other_version(title, rec["disambiguation"].as_str().unwrap_or(""))
-        {
-            continue;
-        }
+    same_title(name, title)
+        && same_artist(artist, &rec["artist-credit"])
+        && !other_version(title, name)
+        && !other_version(title, rec["disambiguation"].as_str().unwrap_or(""))
+}
+
+/// The records of `answer` that hold the song at this length, and the year it first came out.
+fn groups(s: &Song, answer: &Value, details: &Value) -> (Vec<Group>, Option<u16>) {
+    let recs = |v: &Value, medley: bool| v["recordings"].as_array().cloned().unwrap_or_default().into_iter().filter(|r| same_song(&s.title, &s.artist, r, medley)).collect::<Vec<Value>>();
+    let (here, more) = (recs(answer, false), recs(details, true));
+    let near = |r: &&Value| r["length"].as_i64().is_some_and(|l| (l - s.duration_ms).abs() <= MAX_LENGTH_GAP_MS);
+    let first = here.iter().filter(near).chain(&more).filter_map(|r| year_of(r["first-release-date"].as_str().unwrap_or(""))).min();
+    let mut all: Vec<Group> = Vec::new();
+    // Only a recording of this length makes a record a candidate; its other editions (same album,
+    // other lengths) then tell when it came out and where the song is on it.
+    for (rec, new) in here.iter().filter(near).map(|r| (r, true)).chain(more.iter().map(|r| (r, false))) {
         for rel in rec["releases"].as_array().into_iter().flatten() {
-            let group = &rel["release-group"];
-            let secondary: Vec<&str> = group["secondary-types"].as_array().into_iter().flatten().filter_map(|t| t.as_str()).collect();
-            if secondary.iter().any(|t| NOT_ORIGINAL.contains(t)) {
+            let g = &rel["release-group"];
+            let (Some(gid), Some(id), Some(album)) = (g["id"].as_str(), rel["id"].as_str(), rel["title"].as_str()) else { continue };
+            let secondary: Vec<&str> = g["secondary-types"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+            if secondary.iter().any(|t| NOT_ORIGINAL.contains(t))
+                || rel["status"].as_str().is_some_and(|s| s != "Official")
+                || (other_version(&s.title, album) && !same_title(album, &s.title))
+            {
                 continue;
             }
-            let rank = match group["primary-type"].as_str() {
+            let kind = match g["primary-type"].as_str() {
+                _ if secondary.contains(&"Soundtrack") => 3,
                 Some("Album") => 0,
                 Some("EP") => 1,
                 Some("Single") => 2,
                 _ => continue,
             };
-            if rel["status"].as_str().is_some_and(|s| s != "Official") {
+            let by = &rel["artist-credit"];
+            let credit = if by.is_null() || (same_artist(&s.artist, by) && !shared(&s.artist, by)) { 0 } else if credits_any(&s.artist, by) { 1 } else { 2 };
+            let date = rel["date"].as_str().filter(|d| year_of(d).is_some()).map_or("9999".to_string(), |d| format!("{d}{}", &"-99-99"[(d.len().min(10) - 4)..]));
+            // Someone else's record (a film's soundtrack, a set of hits) counts only when the
+            // song came out on it.
+            if credit == 2 && (year_of(&date) != year_of(rec["first-release-date"].as_str().unwrap_or("")) || date == "9999") {
                 continue;
             }
-            let (Some(id), Some(album)) = (rel["id"].as_str(), rel["title"].as_str()) else { continue };
-            if other_version(title, album) && !same_title(album, title) {
-                continue;
+            let official = rel["status"].as_str().is_some();
+            let at = match all.iter().position(|x| x.id == gid) {
+                Some(i) => i,
+                None if new => {
+                    all.push(Group { id: gid.into(), album: album.trim().into(), release: id.into(), date: date.clone(), kind, credit, by: names(by), official, editions: Vec::new(), tracks: Vec::new() });
+                    all.len() - 1
+                }
+                None => continue,
+            };
+            let x = &mut all[at];
+            // The earliest edition names the album; one marked official before any other.
+            if (official, std::cmp::Reverse(&date)) > (x.official, std::cmp::Reverse(&x.date)) {
+                (x.album, x.release, x.official) = (album.trim().into(), id.into(), official);
+                x.date = date.clone();
             }
-            let gid = group["id"].as_str().unwrap_or("").to_string();
-            let date = rel["date"].as_str().unwrap_or("").to_string();
-            // Someone else's record (a film's soundtrack, a set of hits) is the song's own only
-            // when the song came out on it.
-            let own = rel["artist-credit"].is_null() || credits_any(artist, &rel["artist-credit"]);
-            if !own && (year_of(&date).is_none() || year_of(&date) != year_of(rec["first-release-date"].as_str().unwrap_or(""))) {
-                continue;
+            x.credit = x.credit.min(credit);
+            if !x.editions.iter().any(|e| e.1 == id) {
+                x.editions.push((album.trim().into(), id.into(), date.clone()));
             }
-            if let Some(y) = year_of(&date) {
-                let e = group_years.entry(gid.clone()).or_insert(y);
-                *e = (*e).min(y);
+            if let Some(m) = rel["media"].as_array().and_then(|m| m.first())
+                && let Some(n) = m["track-offset"].as_u64().map(|o| o as u32 + 1).or_else(|| m["track"][0]["number"].as_str().and_then(|n| n.parse().ok()))
+            {
+                x.tracks.push((date, m["position"].as_u64().unwrap_or(1), n));
             }
-            let track_no = rel["media"]
-                .as_array()
-                .and_then(|m| m.first())
-                .and_then(|m| m["track"].as_array().and_then(|t| t.first()).and_then(|t| t["number"].as_str()).and_then(|n| n.parse().ok()));
-            cands.push(Cand {
-                // The artist's own records first, whatever their kind.
-                rank: if own { rank } else { rank + 3 },
-                date: if date.is_empty() { "9999".into() } else { date },
-                found: Found { album: album.trim().to_string(), year: None, track_no, release: id.into(), group: gid },
-            });
         }
     }
-    cands.sort_by(|a, b| (a.rank, &a.date).cmp(&(b.rank, &b.date)));
-    let mut best = cands.first()?.found.clone();
-    // The number most releases of the album give: an LP numbers its tracks "A3" or by side, a
-    // deluxe edition may put the song elsewhere too.
+    // The name most editions have, not a "(special UK edition)" that happens to be the first.
+    for g in &mut all {
+        let uses = |t: &str| g.editions.iter().filter(|e| e.0 == t).count();
+        if let Some(e) = g.editions.iter().max_by_key(|e| (uses(&e.0), std::cmp::Reverse(&e.2))) {
+            (g.album, g.release) = (e.0.clone(), e.1.clone());
+        }
+    }
+    let late = |g: &Group| first.is_some_and(|f| year_of(&g.date).is_some_and(|y| y < 9999 && y > f + LATE_YEARS));
+    all.sort_by(|a, b| (!a.official, a.credit, late(a), a.kind, &a.date).cmp(&(!b.official, b.credit, late(b), b.kind, &b.date)));
+    (all, first)
+}
+
+/// The song's track number on the original edition: what most first-disc editions of the earliest
+/// year say. A second disc (an LP's, a reissue's bonus) counts only when there is nothing else.
+fn original_track(tracks: &[(String, u64, u32)]) -> Option<u32> {
+    let disc = tracks.iter().map(|t| t.1).min()?;
+    let year = tracks.iter().filter(|t| t.1 == disc).map(|t| &t.0[..4]).min()?;
     let mut votes: std::collections::BTreeMap<u32, usize> = std::collections::BTreeMap::new();
-    for n in cands.iter().filter(|c| c.found.group == best.group).filter_map(|c| c.found.track_no) {
-        *votes.entry(n).or_default() += 1;
+    for t in tracks.iter().filter(|t| t.1 == disc && &t.0[..4] == year) {
+        *votes.entry(t.2).or_default() += 1;
     }
-    let most = votes.values().max().copied().unwrap_or(0);
-    if best.track_no.is_none_or(|n| votes[&n] < most) {
-        best.track_no = votes.iter().find(|(_, v)| **v == most).map(|(n, _)| *n);
-    }
-    best.year = group_years.get(&best.group).copied();
-    Some(best)
+    let most = *votes.values().max()?;
+    votes.into_iter().find(|(_, v)| *v == most).map(|(n, _)| n)
+}
+
+/// The song's record from MusicBrainz's `answer`, or None when nothing matches: same title and
+/// first artist (normalised), length within [`MAX_LENGTH_GAP_MS`], not a compilation, live or
+/// remix record. The artist's own earliest album first (else EP, single, soundtrack). `details`
+/// (see [`detail_clause`]) holds the other editions of the candidates, for the year and the track
+/// number of the original one. What is not surely the song's own record says why in `doubt`.
+pub fn choose(s: &Song, answer: &Value, details: &Value) -> Option<Found> {
+    let (all, first) = groups(s, answer, details);
+    let g = all.first()?;
+    let year = year_of(&g.date).filter(|y| *y < 9999);
+    let rival = all[1..].iter().find(|x| {
+        let (a, b) = (normalize(&x.album), normalize(&g.album));
+        g.kind == 0 && x.kind == 0 && x.official && x.credit == 0 && year.is_some() && year_of(&x.date) == year && !a.starts_with(&b) && !b.starts_with(&a)
+    });
+    let doubt = if !g.official {
+        Some("not marked as an official release".to_string())
+    } else if g.credit > 0 {
+        Some(format!("a record by {}", if g.by.is_empty() { "someone else" } else { &g.by }))
+    } else if g.kind == 3 {
+        Some("a soundtrack".into())
+    } else if let (Some(y), Some(f)) = (year, first)
+        && y > f + LATE_YEARS
+    {
+        Some(format!("the song first came out in {f}"))
+    } else if year.is_none() {
+        Some("no release date".into())
+    } else if g.kind == 2 && !normalize(&s.title).starts_with(&base_title(&g.album)) {
+        Some("a single named after another song".into())
+    } else if normalize(&s.title).split(' ').any(|w| w == "mix" || w == "remix") {
+        Some("this file is a mix, the album may hold another version".into())
+    } else {
+        rival.map(|x| format!("also on “{}” the same year", x.album))
+    };
+    Some(Found { album: g.album.clone(), year, track_no: original_track(&g.tracks), release: g.release.clone(), group: g.id.clone(), doubt })
+}
+
+/// Sure enough to be written without asking: no doubt about the record, and no other album name
+/// replaced.
+pub fn sure(old_album: &str, found: &Found) -> bool {
+    found.doubt.is_none() && (old_album.trim().is_empty() || normalize(old_album) == normalize(&found.album))
+}
+
+/// Asks for every edition of the song's likeliest records, whatever the song's length on them.
+fn detail_clause(s: &Song, answer: &Value) -> Option<String> {
+    let ids: Vec<String> = groups(s, answer, &Value::Null).0.into_iter().take(4).map(|g| g.id).collect();
+    (!ids.is_empty()).then(|| format!("(recording:{} AND rgid:({}))", quoted(&bare_title(&s.title)), ids.join(" OR ")))
 }
 
 // ---- Network ---------------------------------------------------------------------------------
@@ -251,17 +368,22 @@ fn pause(n: u32) -> Duration {
 /// What to ask about one song, or None when it cannot be searched. The length is part of the
 /// question: a hit has hundreds of recordings, and only the ones this long can match.
 fn clause(s: &Song) -> Option<String> {
+    clause_within(s, MAX_LENGTH_GAP_MS)
+}
+
+fn clause_within(s: &Song, gap: i64) -> Option<String> {
     let first = split_artists(&s.artist).into_iter().next().unwrap_or_default();
     // As written: MusicBrainz reads "can't" as one word, and would not find "can t".
     let title = bare_title(&s.title);
     if base_title(&title).is_empty() || first.trim().is_empty() || first == "Unknown artist" {
         return None;
     }
-    let (from, to) = ((s.duration_ms - MAX_LENGTH_GAP_MS).max(0), s.duration_ms + MAX_LENGTH_GAP_MS);
+    let (from, to) = ((s.duration_ms - gap).max(0), s.duration_ms + gap);
     Some(format!("(recording:{} AND artist:{} AND dur:[{from} TO {to}])", quoted(&title), quoted(&first)))
 }
 
-/// Asks MusicBrainz about a few songs (one request per [`BATCH`], at most one per second over the
+/// Asks MusicBrainz about a few songs (two requests per [`BATCH`]: the songs, then the
+/// editions of the records found; at most one per second over the
 /// whole app). When it is overloaded, asks again until it answers; `waiting` gets the number of
 /// refusals so far. An answer per song, or an error once it gave up (or `stop` said so).
 pub fn lookup_many(songs: &[Song], stop: &dyn Fn() -> bool, waiting: &dyn Fn(u32)) -> Result<Vec<Option<Found>>, String> {
@@ -273,23 +395,75 @@ pub fn lookup_many(songs: &[Song], stop: &dyn Fn() -> bool, waiting: &dyn Fn(u32
         return Ok(all);
     }
     let clauses: Vec<String> = songs.iter().filter_map(clause).collect();
+    let answer = search_all(&clauses, stop, waiting)?;
+    let more: Vec<String> = songs.iter().filter_map(|s| detail_clause(s, &answer)).collect();
+    let details = search_all(&more, stop, waiting)?;
+    Ok(songs.iter().map(|s| choose(s, &answer, &details)).collect())
+}
+
+/// MusicBrainz's answers about one song whose length is only announced (a download going on).
+pub struct Asked {
+    pub answer: Value,
+    pub details: Value,
+    song: Song,
+    more: Option<String>,
+}
+
+/// How far the real length may be from the announced one for [`Asked`] to still tell.
+const ANNOUNCED_GAP_MS: i64 = 2_000;
+
+/// Like [`lookup_many`] for one song, keeping the answers: [`settle`] then decides with the real
+/// length, without asking again in most cases.
+pub fn ask(s: &Song, stop: &dyn Fn() -> bool) -> Result<Asked, String> {
+    let q: Vec<String> = clause_within(s, MAX_LENGTH_GAP_MS + ANNOUNCED_GAP_MS).into_iter().collect();
+    let answer = search_all(&q, stop, &|_| {})?;
+    let more = detail_clause(s, &answer);
+    let details = search_all(more.as_slice(), stop, &|_| {})?;
+    Ok(Asked { answer, details, song: s.clone(), more })
+}
+
+/// The song's record, now that its real length is known: what [`lookup_many`] would say of it.
+pub fn settle(mut a: Asked, s: &Song, stop: &dyn Fn() -> bool) -> Result<Option<Found>, String> {
+    let cut = a.answer["count"].as_u64().unwrap_or(0) > a.answer["recordings"].as_array().map_or(0, |r| r.len() as u64);
+    if cut || (a.song.duration_ms - s.duration_ms).abs() > ANNOUNCED_GAP_MS {
+        return Ok(lookup_many(std::slice::from_ref(s), stop, &|_| {})?.remove(0));
+    }
+    let more = detail_clause(s, &a.answer);
+    if more != a.more {
+        a.details = search_all(more.as_slice(), stop, &|_| {})?;
+    }
+    Ok(choose(s, &a.answer, &a.details))
+}
+
+/// One request for all the clauses, or halves of them when there are too many answers for one.
+fn search_all(clauses: &[String], stop: &dyn Fn() -> bool, waiting: &dyn Fn(u32)) -> Result<Value, String> {
     if clauses.is_empty() {
-        return Ok(vec![None; songs.len()]);
+        return Ok(Value::Null);
     }
-    let answer = search(&clauses.join(" OR "), stop, waiting)?;
+    let mut answer = search(&clauses.join(" OR "), stop, waiting)?;
     let got = answer["recordings"].as_array().map_or(0, Vec::len);
-    // Too many answers for one request: some songs may be missing from it.
-    if songs.len() > 1 && answer["count"].as_u64().unwrap_or(0) > got as u64 {
-        let (a, b) = songs.split_at(songs.len() / 2);
-        let mut all = lookup_many(a, stop, waiting)?;
-        all.extend(lookup_many(b, stop, waiting)?);
-        return Ok(all);
+    if clauses.len() > 1 && answer["count"].as_u64().unwrap_or(0) > got as u64 {
+        let (a, b) = clauses.split_at(clauses.len() / 2);
+        let mut all = Vec::new();
+        for half in [a, b] {
+            all.extend(search_all(half, stop, waiting)?["recordings"].as_array().cloned().unwrap_or_default());
+        }
+        answer = serde_json::json!({ "recordings": all });
     }
-    Ok(songs.iter().map(|s| choose(&s.title, &s.artist, s.duration_ms, &answer)).collect())
+    Ok(answer)
 }
 
 fn search(query: &str, stop: &dyn Fn() -> bool, waiting: &dyn Fn(u32)) -> Result<Value, String> {
     let url = format!("{}/ws/2/recording/?fmt=json&limit={LIMIT}&query={}", mb_base(), crate::net::enc(query));
+    let kept = CACHE.lock().unwrap().as_ref().map(|d| d.join(format!("{:016x}.json", {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut h = DefaultHasher::new();
+        query.hash(&mut h);
+        h.finish()
+    })));
+    if let Some(v) = kept.as_ref().and_then(|f| std::fs::read_to_string(f).ok()).and_then(|t| serde_json::from_str(&t).ok()) {
+        return Ok(v);
+    }
     let (mut busy, mut down) = (0, 0);
     loop {
         if stop() {
@@ -299,6 +473,9 @@ fn search(query: &str, stop: &dyn Fn() -> bool, waiting: &dyn Fn(u32)) -> Result
         match crate::net::get(&url, &[("User-Agent", USER_AGENT), ("Accept", "application/json")]) {
             Ok((200, body)) => {
                 waiting(0);
+                if let Some(f) = &kept {
+                    let _ = std::fs::write(f, &body);
+                }
                 return serde_json::from_str(&body).map_err(|_| "MusicBrainz gave an unreadable answer".to_string());
             }
             Ok((429 | 500..=599, _)) => {
@@ -461,6 +638,31 @@ pub fn write(path: &Path, edit: &Edit) -> Result<(), String> {
     result
 }
 
+/// What the tags say, as written (for the phone).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct RawTags {
+    pub album: Option<String>,
+    pub date: Option<String>,
+    pub track_no: Option<u32>,
+    /// The front cover: (MIME type, bytes).
+    pub cover: Option<(String, Vec<u8>)>,
+}
+
+pub fn raw_tags(path: &Path) -> Result<RawTags, String> {
+    let file = read(path)?;
+    let Some(tag) = file.primary_tag().or_else(|| file.first_tag()) else { return Ok(RawTags::default()) };
+    Ok(RawTags {
+        album: tag.album().map(|a| a.to_string()),
+        date: date_of(tag),
+        track_no: tag.track(),
+        cover: tag.pictures().iter().find(|p| p.pic_type() == PictureType::CoverFront).map(|p| (mime_of(p.data()).to_string(), p.data().to_vec())),
+    })
+}
+
+fn date_of(tag: &Tag) -> Option<String> {
+    tag.get_string(ItemKey::RecordingDate).or_else(|| tag.get_string(ItemKey::Year)).map(str::to_string)
+}
+
 // ---- Undo ------------------------------------------------------------------------------------
 
 /// The undo store: one folder per fix, the newest last.
@@ -468,16 +670,51 @@ pub fn undo_dir(data_dir: &Path) -> PathBuf {
     data_dir.join("fix-undo")
 }
 
+/// Corrections written after a download on their own: known to the phone sync like any fix, but
+/// not what "Undo last fix" takes back.
+const AUTO: &str = "auto";
+
 fn batches(data_dir: &Path) -> Vec<PathBuf> {
+    folders(data_dir, |x| x.is_none())
+}
+
+fn folders(data_dir: &Path, wanted: impl Fn(Option<&std::ffi::OsStr>) -> bool) -> Vec<PathBuf> {
     let mut v: Vec<PathBuf> = std::fs::read_dir(undo_dir(data_dir))
         .into_iter()
         .flatten()
         .flatten()
         .map(|e| e.path())
-        .filter(|p| p.join("files.json").exists() && p.extension().is_none())
+        .filter(|p| p.join("files.json").exists() && wanted(p.extension()))
         .collect();
     v.sort();
     v
+}
+
+fn undone_file(data_dir: &Path) -> PathBuf {
+    undo_dir(data_dir).join("undone.json")
+}
+
+/// Songs put back by an undo -> when. The phone puts them back too at the next sync.
+fn undone(data_dir: &Path) -> std::collections::BTreeMap<String, String> {
+    std::fs::read(undone_file(data_dir)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
+/// Every song fixed here, with its latest fix, or put back: (path, revision, undone).
+pub fn history(data_dir: &Path) -> Vec<(String, String, bool)> {
+    let mut all: std::collections::BTreeMap<String, (String, bool)> = undone(data_dir).into_iter().map(|(p, t)| (p, (format!("undo-{t}"), true))).collect();
+    // The newest fix still in place wins, over an older one and over an undo before it.
+    for b in folders(data_dir, |x| x.is_none_or(|x| x == AUTO)) {
+        let rev = b.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let saved: Vec<Saved> = std::fs::read(b.join("files.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        for s in saved {
+            all.insert(s.path, (rev.clone(), false));
+        }
+    }
+    all.into_iter().map(|(p, (rev, undo))| (p, rev, undo)).collect()
+}
+
+fn stamp() -> String {
+    chrono::Local::now().format("%Y%m%d-%H%M%S-%3f").to_string()
 }
 
 /// How many files the last fix changed (0: nothing to undo).
@@ -498,8 +735,15 @@ pub struct Batch {
 
 impl Batch {
     pub fn start(data_dir: &Path) -> Result<Batch, String> {
-        let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S-%3f").to_string();
-        let dir = undo_dir(data_dir).join(stamp);
+        Self::start_in(undo_dir(data_dir).join(stamp()))
+    }
+
+    /// For a song just downloaded, corrected without the user.
+    pub fn start_auto(data_dir: &Path) -> Result<Batch, String> {
+        Self::start_in(undo_dir(data_dir).join(format!("{}.{AUTO}", stamp())))
+    }
+
+    fn start_in(dir: PathBuf) -> Result<Batch, String> {
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         Ok(Batch { dir, saved: Vec::new() })
     }
@@ -518,7 +762,7 @@ impl Batch {
         let saved = Saved {
             path: path.to_string_lossy().into_owned(),
             album: tag.and_then(|t| t.album()).map(|a| a.to_string()),
-            date: tag.and_then(|t| t.get_string(ItemKey::RecordingDate).or_else(|| t.get_string(ItemKey::Year))).map(str::to_string),
+            date: tag.and_then(date_of),
             track_no: tag.and_then(|t| t.track()),
             fronts,
             modified_ms: modified(path)?.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0),
@@ -555,6 +799,8 @@ pub fn undo_last(data_dir: &Path) -> Result<(usize, Vec<String>), String> {
     let Some(dir) = batches(data_dir).pop() else { return Err("nothing to undo".into()) };
     let saved: Vec<Saved> = serde_json::from_slice(&std::fs::read(dir.join("files.json")).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
     let (mut done, mut errors) = (0, Vec::new());
+    let mut log = undone(data_dir);
+    let now = stamp();
     for s in &saved {
         let path = Path::new(&s.path);
         let mut fronts = Vec::new();
@@ -566,11 +812,16 @@ pub fn undo_last(data_dir: &Path) -> Result<(usize, Vec<String>), String> {
         }
         let edit = Edit { album: Some(s.album.clone()), date: Some(s.date.clone()), track_no: Some(s.track_no), fronts: Some(fronts) };
         match path.exists().then(|| write(path, &edit)) {
-            Some(Ok(())) => done += 1,
+            Some(Ok(())) => {
+                done += 1;
+                log.insert(s.path.clone(), now.clone());
+            }
             Some(Err(e)) => errors.push(format!("{}: {e}", s.path)),
             None => errors.push(format!("{}: no longer there", s.path)),
         }
     }
+    // Before the fix leaves the store, so no moment has neither.
+    serde_json::to_vec_pretty(&log).map_err(|e| e.to_string()).and_then(|b| crate::storage::write_atomic(&undone_file(data_dir), &b).map_err(|e| e.to_string()))?;
     if errors.is_empty() {
         std::fs::remove_dir_all(&dir).map_err(|e| e.to_string())?;
     } else {

@@ -246,7 +246,11 @@ impl App {
                     widgets::text_fit(ui, &name.join(" • "), theme::font(14.0), theme::TEXT, w, Sense::hover());
                     match &job.state {
                         JobState::Running { progress, stage } => {
-                            ui.label(RichText::new(stage).small().color(theme::TEXT_DIM));
+                            let text = match self.dl.look(job.id).text() {
+                                Some(l) => format!("{stage} • {l}"),
+                                None => stage.clone(),
+                            };
+                            ui.label(RichText::new(text).small().color(theme::TEXT_DIM));
                             let (bar, _) = ui.allocate_exact_size(vec2(w, 4.0), Sense::hover());
                             ui.painter().rect_filled(bar, 2.0, theme::PANEL);
                             let mut fill = bar;
@@ -257,7 +261,10 @@ impl App {
                         st => {
                             let (text, color) = match st {
                                 JobState::Queued => (format!("Waiting • {}", job.target.name()), theme::TEXT_DIM),
-                                JobState::Done { .. } => (format!("Added to {}", job.target.name()), theme::TEXT_DIM),
+                                JobState::Done { .. } => {
+                                    let l = self.dl.look(job.id).text().map(|l| format!(" • {l}")).unwrap_or_default();
+                                    (format!("Added to {}{l}", job.target.name()), theme::TEXT_DIM)
+                                }
                                 JobState::Skipped { reason } => (reason.clone(), theme::TEXT_DIM),
                                 JobState::Failed { reason } => (reason.clone(), theme::DANGER),
                                 _ => ("Cancelled".to_string(), theme::TEXT_DIM),

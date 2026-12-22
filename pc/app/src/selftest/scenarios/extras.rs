@@ -484,6 +484,10 @@ pub(super) fn audio_live(app: &App) -> Result<Vec<Step>, String> {
 /// yt-dlp's metadata by the core live test of the same video.
 const CC_VIDEO: &str = "https://www.youtube.com/watch?v=SkVqJ1SGeL0";
 
+/// "Monkeys Spinning Monkeys" by Kevin MacLeod (incompetech.com), Creative Commons Attribution 4.0,
+/// from his own channel.
+const CC_SONG: &str = "https://music.youtube.com/watch?v=2eZVbrO6Z1M";
+
 /// The downloaded file (kept: closing the dialog clears finished jobs).
 static GOT: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
 
@@ -502,8 +506,17 @@ fn downloaded(a: &App) -> Option<PathBuf> {
 /// The real yt-dlp and ffmpeg, driven through the download dialog, into the scenario's own
 /// music folder: the file, its tags and square cover, the library, and playback.
 pub(super) fn download_real_live(app: &App) -> Result<Vec<Step>, String> {
+    real_download(app, CC_VIDEO, false)
+}
+
+/// The same with the real MusicBrainz and Cover Art Archive.
+pub(super) fn download_album_live(app: &App) -> Result<Vec<Step>, String> {
+    real_download(app, CC_SONG, true)
+}
+
+fn real_download(app: &App, link: &str, album: bool) -> Result<Vec<Step>, String> {
     let tools = app.tools().ok_or("yt-dlp or ffmpeg is missing (this scenario uses the real ones)")?;
-    ensure(app.prefs.root.contains("mediadrop-selftest-download-real-live") && app.lib.tracks.len() == 1, || {
+    ensure(app.prefs.root.contains("mediadrop-selftest-download-") && app.lib.tracks.len() == 1, || {
         format!("run through the driver: root {}, {} songs", app.prefs.root, app.lib.tracks.len())
     })?;
     let mut v = vec![check(format!("the real yt-dlp: {}", tools.ytdlp.display()), |a| {
@@ -511,7 +524,7 @@ pub(super) fn download_real_live(app: &App) -> Result<Vec<Step>, String> {
     })];
     v.push(Step::Click(t("Download music")));
     v.push(wait_for("the download dialog", 5, |a| a.dl.open));
-    v.extend(type_link(CC_VIDEO));
+    v.extend(type_link(link));
     v.push(wait_for("the link is read by yt-dlp", 60, |a| matches!(&a.dl.preview, Preview::Song { from_link: true, .. })));
     v.push(Step::Wait(secs(2)));
     v.push(shot("link-preview"));
@@ -533,6 +546,18 @@ pub(super) fn download_real_live(app: &App) -> Result<Vec<Step>, String> {
         println!("    {}: {size} bytes, {tags}, cover {}×{}", f.display(), img.width(), img.height());
         ensure(img.width() == img.height() && img.width() >= 300, || format!("cover {}×{}", img.width(), img.height()))
     }));
+    if album {
+        v.push(wait_for("the album is in the file, at once or a little later", 200, |a| {
+            downloaded(a).is_some_and(|f| mediadrop_core::fixmeta::read_info(&f).is_ok_and(|i| !i.album.is_empty()))
+        }));
+        v.push(check("album, year and cover from MusicBrainz", |a| {
+            let f = downloaded(a).ok_or("no file")?;
+            let i = mediadrop_core::fixmeta::read_info(&f).map_err(|e| e.to_string())?;
+            println!("    album {:?}, {:?}, track {:?}, cover {:?} bytes", i.album, i.year, i.track_no, i.cover.as_ref().map(|c| c.len()));
+            ensure(i.year.is_some() && i.cover.is_some(), || "no year or no cover".into())
+        }));
+        v.push(shot("album"));
+    }
     v.push(wait_for("in the library after the rescan", 30, |a| {
         downloaded(a).is_some_and(|f| a.lib.tracks.values().any(|t| std::path::Path::new(&t.path) == f))
     }));

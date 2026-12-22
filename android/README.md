@@ -68,7 +68,7 @@ Music/MediaDrop/
 
 - Chaque sous-dossier est une playlist. Un fichier `.m3u8` dans le dossier fixe l'ordre ; les autres morceaux suivent, du plus ancien au plus récent.
 - Les fichiers à la racine vont dans « Unsorted », sauf s'ils sont déjà dans une playlist créée dans l'appli.
-- Titre, artiste, album et pochette sont lus dans les tags des fichiers.
+- Titre, artiste, album et pochette sont lus dans les tags des fichiers. Les accents sont lus selon l'alphabet indiqué dans le fichier, sans laisser Android le deviner.
 - La bibliothèque se met à jour quand on tire l'écran vers le bas, quand on revient dans l'appli, ou avec « Rescan » dans les réglages.
 
 ## Télécharger depuis l'appli
@@ -78,6 +78,7 @@ Le bouton de téléchargement (accueil ou bibliothèque) ouvre une fenêtre :
 - **Par nom** : on tape le nom d'un morceau, le meilleur résultat s'affiche avec sa pochette, son titre, son artiste et sa durée, et les autres résultats en dessous pour choisir.
 - **Par lien** : on colle un lien Spotify, YouTube ou YouTube Music, ou on le **partage** vers l'appli depuis une autre appli (Partager → MediaDrop Music). Un lien d'album ou de playlist liste tous ses morceaux et télécharge ceux qui manquent dans une nouvelle playlist du même nom.
 - **Anti-doublon** : un morceau déjà présent est signalé (« Already in … ») avant de le télécharger une deuxième fois.
+- **Album et pochette** : pendant le téléchargement, l'album, l'année, le numéro de piste et la pochette sont cherchés sur MusicBrainz et la Cover Art Archive (mêmes règles que *Fix metadata* sur le PC). Seule une correspondance sûre est écrite ; sinon le morceau garde l'album et l'image de la source. Si la réponse tarde, le morceau est enregistré tel quel et complété plus tard. Réglage : « Find the album and cover of downloaded songs ».
 - On choisit la playlist de destination. Les téléchargements continuent en arrière-plan avec une notification ; on peut les annuler ou les relancer.
 
 Tout se passe sur le téléphone (yt-dlp et ffmpeg embarqués). Le fichier est enregistré en `Artiste - Titre.mp3` avec ses tags et sa pochette.
@@ -99,7 +100,8 @@ La version Windows de l'appli, **MediaDrop Music pour PC** (dossier [`../pc`](..
 3. Le PC montre ce qui va se passer **avant** de commencer, puis lance la synchro :
    - les morceaux qui ne sont que sur le PC sont envoyés au téléphone, ceux qui ne sont que sur le téléphone sont copiés sur le PC (les morceaux sont reconnus par dossier et nom de fichier) ;
    - les morceaux supprimés dans l'appli du téléphone partent dans la **corbeille** du PC (jamais supprimés définitivement), et le téléphone oublie ensuite ces suppressions ;
-   - les likes, les morceaux masqués, les playlists et les statistiques d'écoute sont fusionnés dans les deux sens : après la synchro, les deux côtés ont les mêmes.
+   - les likes, les morceaux masqués, les playlists et les statistiques d'écoute sont fusionnés dans les deux sens : après la synchro, les deux côtés ont les mêmes ;
+   - les albums, années et pochettes corrigés sur le PC (*Fix metadata*) sont mis à jour sur le téléphone, et remis comme avant si la correction est annulée sur le PC. Seules les étiquettes sont envoyées : le son, le titre, l'artiste, le nom et la date du fichier ne changent pas. Android demande une fois l'accord pour les morceaux que l'appli n'a pas enregistrés elle-même (bouton *Update N songs* sur l'écran de synchro) ; un morceau en cours de lecture est mis à jour quand un autre démarre. MP3 seulement, et pas sous Android 10.
 
 Le dernier changement gagne, d'un côté ou de l'autre : un like retiré, un morceau réaffiché ou une playlist supprimée se répercutent, et une playlist modifiée des deux côtés garde en entier la version modifiée en dernier. Les likes et playlists d'avant cette version n'ont pas de date : ils restent tant qu'on ne les retire pas. Restaurer un fichier de sauvegarde ne fait toujours qu'ajouter.
 
@@ -110,6 +112,7 @@ Quand l'écran de synchro Wi-Fi est ouvert, l'appli écoute sur le réseau local
 ## Technique
 
 - Kotlin, Jetpack Compose (Material 3), Media3 / ExoPlayer avec un `MediaSessionService`.
+- Albums et pochettes des téléchargements : [MusicBrainz](https://musicbrainz.org) et [Cover Art Archive](https://coverartarchive.org), une question par seconde au plus (`data/AlbumLookup.kt`). Les règles (`data/AlbumMatch.kt`) sont celles du PC ; les tests des deux applis partagent les mêmes cas (`pc/core/src/fixmeta/cases.json`).
 - Téléchargements : [youtubedl-android](https://github.com/yausername/youtubedl-android) (yt-dlp + ffmpeg sur le téléphone, yt-dlp se met à jour au plus une fois par jour).
 - Paroles : [LRCLIB](https://lrclib.net).
 - Aucune donnée n'est envoyée ailleurs que vers ces services, et seulement quand on cherche, télécharge ou affiche des paroles.

@@ -76,6 +76,7 @@ import com.mediadrop.music.data.SongResult
 import com.mediadrop.music.download.DownloadJob
 import com.mediadrop.music.download.DownloadTarget
 import com.mediadrop.music.download.JobState
+import com.mediadrop.music.download.Look
 import com.mediadrop.music.ui.DlPreview
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Link
@@ -403,9 +404,15 @@ private fun Downloads(
                     listOf(job.item.title, job.item.artist).filter { it.isNotBlank() }.joinToString(" • "),
                     maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyMedium,
                 )
+                val album = when (val a = job.album) {
+                    Look.Off -> ""
+                    Look.Looking -> " • looking up the album"
+                    Look.Later -> " • album still being looked up"
+                    is Look.Written -> " • album: ${a.what}"
+                }
                 when (val st = job.state) {
                     is JobState.Running -> {
-                        Text(st.stage, color = TextSecondary, style = MaterialTheme.typography.bodySmall, maxLines = 1)
+                        Text(st.stage + album, color = TextSecondary, style = MaterialTheme.typography.bodySmall, maxLines = 1)
                         Spacer(Modifier.height(4.dp))
                         if (st.progress <= 0f) LinearProgressIndicator(Modifier.fillMaxWidth(), color = Accent, trackColor = Surface2)
                         else LinearProgressIndicator({ st.progress }, Modifier.fillMaxWidth(), color = Accent, trackColor = Surface2)
@@ -413,7 +420,7 @@ private fun Downloads(
                     else -> Text(
                         when (st) {
                             JobState.Queued -> "Waiting • ${job.target.name}"
-                            is JobState.Done -> "Added to ${job.target.name}"
+                            is JobState.Done -> "Added to ${job.target.name}$album"
                             is JobState.Skipped -> st.reason
                             is JobState.Failed -> st.reason
                             JobState.Cancelled -> "Cancelled"

@@ -41,6 +41,16 @@ sealed interface JobState {
     data object Cancelled : JobState
 }
 
+/** Where the lookup of a song's album stands ("Find the album and cover of downloaded songs"). */
+sealed interface Look {
+    /** Switched off, or nothing sure: the album and picture of the source stay. */
+    data object Off : Look
+    data object Looking : Look
+    /** Saved without it: the lookup goes on. */
+    data object Later : Look
+    data class Written(val what: String) : Look
+}
+
 data class DownloadJob(
     val id: Long,
     val item: DownloadItem,
@@ -48,6 +58,7 @@ data class DownloadJob(
     /** Download even when the library already has the song (the user said "Download anyway"). */
     val force: Boolean,
     val state: JobState = JobState.Queued,
+    val album: Look = Look.Off,
 ) {
     val finished get() = state !is JobState.Queued && state !is JobState.Running
 }
@@ -97,6 +108,13 @@ class DownloadQueue(private val app: MusicApp) {
         _jobs.value = _jobs.value.map { if (it.id == id) block(it) else it }
     }
 
+    /** The lookup of a song saved without its album ended: [what] was written, "" for nothing. */
+    fun albumDone(path: String, what: String) = synchronized(this) {
+        _jobs.value = _jobs.value.map {
+            if ((it.state as? JobState.Done)?.path == path) it.copy(album = if (what.isEmpty()) Look.Off else Look.Written(what)) else it
+        }
+    }
+
     private fun state(id: Long) = _jobs.value.firstOrNull { it.id == id }?.state
 
     /** Runs queued jobs until none is left (called by [DownloadService]). */
@@ -134,11 +152,16 @@ class DownloadQueue(private val app: MusicApp) {
             }
         }
         runningId = job.id
-        update(job.id) { it.copy(state = JobState.Running(0f, "Preparing…")) }
+        val album = if (app.prefs.albumLookup.value) app.albums.start(item.title, item.artist, item.durationMs) else null
+        update(job.id) { it.copy(state = JobState.Running(0f, "Preparing…"), album = if (album != null) Look.Looking else Look.Off) }
+        var goesOn = false
         try {
-            val path = app.downloader.download(item, folder, processId(job.id)) { p, stage ->
+            val saved = app.downloader.download(item, folder, processId(job.id), album, { state(job.id) == JobState.Cancelled }) { p, stage ->
                 if (state(job.id) is JobState.Running) update(job.id) { it.copy(state = JobState.Running(p, stage)) }
             }
+            val path = saved.path
+            goesOn = saved.late
+            update(job.id) { it.copy(album = saved.album?.let { a -> Look.Written(a) } ?: if (saved.late) Look.Later else Look.Off) }
             if (state(job.id) == JobState.Cancelled) return
             repo.rescan(app.prefs.root.value)
             (job.target as? DownloadTarget.AppPlaylist)?.let { t ->
@@ -153,6 +176,7 @@ class DownloadQueue(private val app: MusicApp) {
             Log.e(TAG, "Download failed: ${item.title}", e)
             update(job.id) { it.copy(state = JobState.Failed(reasonOf(e))) }
         } finally {
+            if (!goesOn) album?.cancel()
             runningId = -1
         }
     }

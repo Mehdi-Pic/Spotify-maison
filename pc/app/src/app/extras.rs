@@ -20,6 +20,14 @@ impl App {
         self.lyrics.poll();
         self.tick_normalize();
         self.tick_downloads();
+        self.late.hold.store(self.phone.busy() || self.fix.working(), std::sync::atomic::Ordering::Relaxed);
+        for (p, l) in std::mem::take(&mut self.dl.late) {
+            self.late.add(p, l);
+        }
+        self.look_up_arrivals();
+        if !self.late.poll().is_empty() {
+            self.rescan();
+        }
         self.tick_sync();
         if let Some(news) = self.fix.poll(&self.dir) {
             // Files changed on disk: read them again (titles, keys and order stay the same).
@@ -169,6 +177,10 @@ impl App {
                     if self.phone.unattended {
                         self.toast(report.summary());
                     }
+                    if self.prefs.album_lookup {
+                        let root = std::path::Path::new(&self.prefs.root);
+                        self.arrived = report.fetched.iter().map(|f| root.join(f).to_string_lossy().into_owned()).collect();
+                    }
                     if report.changed_files() {
                         self.rescan();
                     } else {
@@ -176,6 +188,21 @@ impl App {
                         self.update_sync_hint();
                     }
                 }
+            }
+        }
+    }
+
+    /// Songs that came from the phone without an album: looked up here, like a download, once
+    /// they are in the library.
+    fn look_up_arrivals(&mut self) {
+        if self.arrived.is_empty() || self.scanning {
+            return;
+        }
+        for path in std::mem::take(&mut self.arrived) {
+            let same = |t: &&mediadrop_core::model::Track| std::path::Path::new(&t.path) == std::path::Path::new(&path);
+            let Some(t) = self.lib.tracks.values().find(same) else { continue };
+            if t.album.trim().is_empty() {
+                self.late.arrived(mediadrop_core::download::lookup::Pending { path: t.path.clone(), title: t.title.clone(), artist: t.artist.clone(), duration_ms: t.duration_ms });
             }
         }
     }
@@ -211,7 +238,7 @@ impl App {
             } else {
                 match self.tools() {
                     None => self.dl.fail(job.id, crate::tools::YTDLP_MISSING.into()),
-                    Some(tools) => self.dl.start(&job, tools, PathBuf::from(folder)),
+                    Some(tools) => self.dl.start(&job, tools, PathBuf::from(folder), self.prefs.album_lookup),
                 }
             }
         }

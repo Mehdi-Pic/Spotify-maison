@@ -129,6 +129,7 @@ private fun MainScaffold(vm: MainViewModel) {
     val albums by vm.albums.collectAsStateWithLifecycle()
     val sleep by vm.sleepTimer.collectAsStateWithLifecycle()
     val normalize by vm.normalize.collectAsStateWithLifecycle()
+    val albumLookup by vm.albumLookup.collectAsStateWithLifecycle()
     val fewerRepeats by vm.fewerRepeats.collectAsStateWithLifecycle()
     val jobs by vm.jobs.collectAsStateWithLifecycle()
     val stats by vm.stats.collectAsStateWithLifecycle()
@@ -164,6 +165,18 @@ private fun MainScaffold(vm: MainViewModel) {
         vm.deleteRequest.value = null
         deleteLauncher.launch(IntentSenderRequest.Builder(sender).build())
     }
+
+    // Android's one question for every song whose album and cover were fixed on the PC.
+    val tagLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) {
+        vm.onTagsAnswered(it.resultCode == Activity.RESULT_OK)
+    }
+    val tagQuestion by vm.tagQuestion.collectAsStateWithLifecycle()
+    LaunchedEffect(tagQuestion) {
+        val sender = tagQuestion ?: return@LaunchedEffect
+        vm.tagQuestion.value = null
+        tagLauncher.launch(IntentSenderRequest.Builder(sender).build())
+    }
+    val pendingTags by vm.pendingTags.collectAsStateWithLifecycle()
 
     // Backup file: saved and opened through the system file picker (Drive, Downloads…).
     val exportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
@@ -230,6 +243,7 @@ private fun MainScaffold(vm: MainViewModel) {
                         likedCount = liked.size, hiddenCount = hidden.count { it in library.tracks },
                         showHidden = showHidden, onShowHidden = vm::setShowHidden,
                         normalize = normalize, onNormalize = vm::setNormalize,
+                        albumLookup = albumLookup, onAlbumLookup = vm::setAlbumLookup,
                         fewerRepeats = fewerRepeats, onFewerRepeats = vm::setFewerRepeats,
                         onExport = {
                             val day = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.ROOT).format(java.util.Date())
@@ -238,6 +252,7 @@ private fun MainScaffold(vm: MainViewModel) {
                         onImport = { importLauncher.launch(arrayOf("application/json", "application/octet-stream", "text/plain")) },
                         onStats = { vm.open(Route.Stats) },
                         onWifiSync = { vm.open(Route.WifiSync) },
+                        pendingTags = pendingTags.songs,
                         pairedWith = pairing?.pcName,
                         onSyncNow = { vm.askPc(); vm.open(Route.WifiSync) },
                         onForgetPc = vm::forgetPc,
@@ -255,6 +270,7 @@ private fun MainScaffold(vm: MainViewModel) {
                     )
                     route is Route.WifiSync -> WifiSyncScreen(
                         status = syncStatus, pairedWith = pairing?.pcName,
+                        pendingTags = pendingTags, onAllowTags = { vm.allowTags() },
                         onStart = vm::startSync, onStop = vm::stopSync, onAskPc = vm::askPc, onForget = vm::forgetPc,
                         onBack = { vm.back() }, contentPadding = pad,
                     )

@@ -7,6 +7,12 @@
 //!   check     <addr> <code>                 wrong code, /hello, /files, /state (counts only)
 //!   roundtrip <addr> <code> <mp3> <folder>  PUT to _synctest/ (only that folder), GET back, same-size skip
 //!   state-noop <addr> <code>                POST the phone's own state back, compare before / after
+//!   tags      <addr> <code> list | done | put <mp3> <name> | fix|undo <mp3> <name> <revision>
+//!             albums and covers (`/tags`), in _synctest/ only: the tags of <mp3> for that song
+//!   tagpc     <temp folder> fix <album> <cover.jpg> | undo | sync <addr> <code> | pair <addr> <code> | wait
+//!             the PC side of the same, with the app's own fix, undo and sync, on the songs in
+//!             <temp folder>/music/_synctest only: no other song, like or playlist is read or sent.
+//!             `wait` answers the phone's “Sync with PC now” (after `pair`, which replaces its pairing)
 //!   fake      <temp folder>                 a stand-in phone for 40 s (code 482913), to rehearse
 //!   lww       <addr> <code> <temp data folder> pull|add|remove <song key>
 //!             "the newest change wins", with one test like and one test playlist from a temporary
@@ -114,6 +120,8 @@ fn main() {
             println!("{}", phone.addr);
             std::thread::sleep(Duration::from_secs(40));
         }
+        "tags" => tags(&client(arg(1), arg(2)), arg(3), &a[4..]),
+        "tagpc" => tagpc(&a[1..]),
         "lww" => lww(&client(arg(1), arg(2)), Path::new(arg(3)), arg(4), arg(5)),
         "preview" => preview(&client(arg(1), arg(2)), Path::new(arg(3)), Path::new(arg(4))),
         other => panic!("unknown command {other}"),
@@ -170,6 +178,97 @@ fn preview(c: &Client, data: &Path, root: &Path) {
     println!("state merge: the PC would gain {} ; the phone would gain {}", pc_gains.describe(), phone_gains.describe());
     println!("phone state: {}", counts(&state));
     println!("merged state: {}", counts(&merged));
+}
+
+/// The app's sync, for the test songs' albums and covers alone.
+fn tag_sync(c: &Client, root: &Path, data: &Path) {
+    struct Quiet;
+    impl sync::Hooks for Quiet {
+        fn progress(&mut self, text: &str, _: u64, _: u64) {
+            println!("  {text}");
+        }
+        fn trash(&mut self, _: &Path) -> Result<(), String> {
+            Err("never here".into())
+        }
+        fn merge_state(&mut self, _: &Value) -> Result<(sync::Added, Value), String> {
+            Err("never here".into())
+        }
+    }
+    let phone = sync::parse_files(&c.files().unwrap());
+    let revs = sync::tags::revisions(data, root);
+    let tags = sync::tags::plan_tags(revs, root, &sync::local_files(root), &phone, c.get_tags().unwrap().as_ref());
+    let ours = |p: &str| p.starts_with("_synctest/");
+    assert!(tags.updates.iter().all(|u| ours(&u.path)) && tags.known.is_empty(), "only test songs");
+    println!("to update: {}, already waiting there: {}", tags.updates.len(), tags.waiting);
+    let plan = sync::Plan { tags, ..Default::default() };
+    let r = sync::run_files_only(c, root, &data.join("work"), &plan, &mut Quiet, &AtomicBool::new(false));
+    println!("updated {:?}\nwaiting {}, failed {:?}, error {:?}\n{}", r.tagged, r.tags_waiting, r.tags_failed, r.error, r.summary());
+}
+
+fn tagpc(a: &[String]) {
+    use mediadrop_core::{fixmeta, sync::pair};
+    let (root, data) = (Path::new(&a[0]).join("music"), Path::new(&a[0]).join("data"));
+    let songs = sync::local_files(&root);
+    assert!(songs.iter().all(|f| f.path.starts_with("_synctest/")), "a temporary folder with test songs only");
+    let secret = data.join("pairing.json");
+    match a[1].as_str() {
+        "fix" => {
+            let cover = std::fs::read(&a[3]).unwrap();
+            let mut b = fixmeta::Batch::start(&data).unwrap();
+            for (i, f) in songs.iter().enumerate() {
+                b.apply(&root.join(&f.path), &fixmeta::Edit::from_found(Some(&a[2]), Some(1999), Some(i as u32 + 1), Some(&cover))).unwrap();
+            }
+            println!("fixed here: {}", b.finish());
+        }
+        "undo" => println!("undone here: {:?}", fixmeta::undo_last(&data).unwrap()),
+        "sync" => tag_sync(&client(&a[2], &a[3]), &root, &data),
+        "pair" => {
+            let (token, id) = pair::new_secrets(None);
+            let v = client(&a[2], &a[3]).pair(&token, &id, &pair::pc_name()).unwrap().unwrap();
+            let p = serde_json::json!({ "token": token, "pc_id": id, "phone_id": v["phone_id"] });
+            std::fs::write(&secret, p.to_string()).unwrap();
+            println!("paired");
+        }
+        "wait" => {
+            let v: Value = serde_json::from_slice(&std::fs::read(&secret).unwrap()).unwrap();
+            let text = |k: &str| v[k].as_str().unwrap().to_string();
+            let p = pair::Pairing { token: text("token"), pc_id: text("pc_id"), phone_id: text("phone_id"), ..Default::default() };
+            let mut seen = pair::Replays::default();
+            for _ in 0..30 {
+                for (line, from) in sync::ask_lan(&format!("{} {}", pair::POLL, p.pc_id), &[], Duration::from_millis(1200)) {
+                    let Some(req) = pair::parse_request(&line) else { continue };
+                    if let Err(e) = pair::verify(&req, &p, pair::now_ms(), &mut seen) {
+                        println!("refused: {e:?}");
+                        continue;
+                    }
+                    println!("the phone asked for a sync");
+                    let c = Client::paired(std::net::SocketAddr::new(from.ip(), req.port), pair::auth_value(&p.token, &req.nonce).unwrap());
+                    c.hello().unwrap();
+                    return tag_sync(&c, &root, &data);
+                }
+            }
+            println!("no request");
+        }
+        other => panic!("unknown step {other}"),
+    }
+}
+
+fn tags(c: &Client, step: &str, a: &[String]) {
+    // Only names, never a path out of the test folder.
+    let rel = || {
+        assert!(!a[1].contains(['/', '\\']), "a file name");
+        format!("_synctest/{}", a[1])
+    };
+    match step {
+        "list" => println!("{:?}", c.get_tags().unwrap()),
+        "done" => c.done("Test of albums and covers").unwrap(),
+        "put" => println!("{:?}", c.send(&rel(), Path::new(&a[0]), &AtomicBool::new(false), &mut |_| {})),
+        "fix" | "undo" => {
+            let body = sync::tags::body(Path::new(&a[0]), &a[2], step == "undo").unwrap();
+            println!("{step} {}: {:?}", rel(), c.post_tags(&rel(), &body));
+        }
+        other => panic!("unknown step {other}"),
+    }
 }
 
 const TEST_LIST: &str = "Synctest F5";

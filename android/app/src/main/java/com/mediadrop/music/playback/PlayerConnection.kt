@@ -200,7 +200,8 @@ class PlayerConnection(
     fun next() = withController { it.seekToNext() }
     fun previous() = withController { it.seekToPrevious() }
     fun seekTo(ms: Long) = withController {
-        it.seekTo(ms)
+        // With the item: a plain seek is refused, silently, until the song has been prepared.
+        it.seekTo(it.currentMediaItemIndex, ms)
         _state.value = _state.value.copy(positionMs = ms)
     }
 

@@ -54,7 +54,7 @@ fn live_youtube_download_of_a_creative_commons_video() {
     item.cover_url = "https://i.ytimg.com/vi/SkVqJ1SGeL0/maxresdefault.jpg".into();
     let dir = std::env::temp_dir().join(format!("mediadrop-live-dl-{}", crate::storage::now_ms()));
     let mut last = String::new();
-    let saved = ytdlp::download(&t, &item, &dir, &dir.join("work"), &AtomicBool::new(false), &mut |_, s| last = s.to_string()).unwrap();
+    let saved = ytdlp::download(&t, &item, &dir, &dir.join("work"), &AtomicBool::new(false), &mut None, &mut |_, s| last = s.to_string()).unwrap();
     println!("{item:?}\n-> {} ({} bytes)", saved.display(), std::fs::metadata(&saved).unwrap().len());
     assert_eq!("Done", last);
     use lofty::file::TaggedFileExt;

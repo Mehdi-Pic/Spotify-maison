@@ -17,7 +17,7 @@ use crate::selftest::{check, ensure, setup, shot, t, wait_for, Step};
 
 static MB: Mutex<Option<FakeMb>> = Mutex::new(None);
 
-fn jpeg(r: u8, g: u8, b: u8) -> Vec<u8> {
+pub(super) fn jpeg(r: u8, g: u8, b: u8) -> Vec<u8> {
     let mut out = Vec::new();
     image::DynamicImage::ImageRgb8(image::RgbImage::from_fn(300, 300, |x, y| image::Rgb([r, g.wrapping_add((x / 30) as u8 * 8), b.wrapping_add((y / 30) as u8 * 8)])))
         .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Jpeg)
@@ -25,7 +25,7 @@ fn jpeg(r: u8, g: u8, b: u8) -> Vec<u8> {
     out
 }
 
-fn answer(title: &str, artist: &str, len: i64, release: &str, album: &str, date: &str, track: &str) -> serde_json::Value {
+pub(super) fn answer(title: &str, artist: &str, len: i64, release: &str, album: &str, date: &str, track: &str) -> serde_json::Value {
     json!({"recordings": [{"title": title, "length": len, "artist-credit": [{"name": artist, "joinphrase": ""}], "releases": [
         {"id": "comp", "title": "Greatest Hits", "date": "1999", "status": "Official", "release-group": {"id": "g-comp", "primary-type": "Album", "secondary-types": ["Compilation"]}, "media": [{"track": [{"number": "1"}]}]},
         {"id": release, "title": album, "date": date, "status": "Official", "release-group": {"id": format!("g-{release}"), "primary-type": "Album", "secondary-types": []}, "media": [{"track": [{"number": track}]}]}
@@ -179,11 +179,35 @@ pub(super) fn fix_metadata(app: &App) -> Result<Vec<Step>, String> {
         }
     }));
 
-    // A playlist from the side bar, then Cancel: nothing written.
+    // A playlist from the side bar, with a doubtful record, then Cancel: nothing written.
+    v.push(setup("a stand-in that knows Roxanne, and Mystery from a soundtrack only", {
+        let (r, m) = (rox.clone(), mystery.clone());
+        move |_| {
+            let mut ost = answer(&m.title, &m.artist, m.duration_ms, "ost", "A Film", "2005", "4");
+            ost["recordings"][0]["releases"][1]["release-group"]["secondary-types"] = json!(["Soundtrack"]);
+            let mb = FakeMb::start(
+                vec![
+                    ("roxanne".into(), answer("Roxanne", "The Police", r.duration_ms + 1200, "rox", "Outlandos d'Amour", "1978-11-02", "7")),
+                    ("mystery".into(), ost),
+                ],
+                Vec::new(),
+            );
+            *fixmeta::MB_BASE.lock().unwrap() = Some(mb.base.clone());
+            *fixmeta::CAA_BASE.lock().unwrap() = Some(mb.base.clone());
+            *MB.lock().unwrap() = Some(mb);
+        }
+    }));
     let bytes_now: PathBuf = PathBuf::from(&rox.path);
     v.push(Step::RightClick(t("Rock")));
     v.push(Step::Click(t("Fix metadata…")));
     v.push(wait_for("Rock looked up", 30, |a| a.fix.stage == Stage::Review && a.fix.rows.len() == 2));
+    v.push(check("Roxanne ticked, the soundtrack not", |a| {
+        let kept: Vec<(&str, bool)> = a.fix.rows.iter().map(|r| (r.title.as_str(), r.keep)).collect();
+        ensure(kept.iter().all(|(t, k)| *k == t.starts_with("Roxanne")), || format!("{kept:?}"))
+    }));
+    v.push(Step::Sees(t("doubt:Mystery Song")));
+    v.push(Step::Wait(secs(1)));
+    v.push(shot("doubtful-row"));
     let snapshot = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
     let s2 = snapshot.clone();
     let b2 = bytes_now.clone();
@@ -192,6 +216,130 @@ pub(super) fn fix_metadata(app: &App) -> Result<Vec<Step>, String> {
     v.push(Step::Wait(Duration::from_millis(500)));
     v.push(check("cancelled: the dialog is closed and no file changed", move |a| {
         ensure(!a.fix.open && std::fs::read(&bytes_now).unwrap() == *snapshot.borrow(), || "written or still open".into())
+    }));
+    v.push(setup("the stand-in stops", |_| {
+        *fixmeta::MB_BASE.lock().unwrap() = None;
+        *fixmeta::CAA_BASE.lock().unwrap() = None;
+        MB.lock().unwrap().take();
+    }));
+    Ok(v)
+}
+
+/// The first file of the music folder's top level whose name has `part`.
+fn saved(a: &App, part: &str) -> Option<PathBuf> {
+    std::fs::read_dir(&a.prefs.root).ok()?.flatten().map(|e| e.path()).find(|p| p.is_file() && p.to_string_lossy().contains(part))
+}
+
+fn get(link: &str, title: &'static str) -> Vec<Step> {
+    vec![
+        Step::Click(t("Download search")),
+        Step::Key(egui::Key::A, egui::Modifiers::CTRL),
+        Step::Type(link.to_string()),
+        wait_for("the link is read", 10, move |a| matches!(&a.dl.preview, crate::downloads::Preview::Song { item, .. } if item.title == title)),
+        Step::Sees(t("Save to")),
+        Step::Wait(Duration::from_millis(500)),
+        Step::Click(t("Download")),
+    ]
+}
+
+/// The album lookup during downloads. The stand-in yt-dlp "downloads" a copy of a real song, so
+/// its length is not the announced one: the match must be confirmed against the file.
+pub(super) fn download_album(app: &App) -> Result<Vec<Step>, String> {
+    use mediadrop_core::download::lookup::Look;
+    ensure(app.prefs.root.contains("mediadrop-selftest-download-album") && app.prefs.album_lookup, || "run through the driver".into())?;
+    let mp3 = app.dir.join("bin").join("fake-audio.mp3");
+    let len = mediadrop_core::scanner::length_ms(&mp3).ok_or("no stand-in audio")?;
+    let cover = jpeg(120, 40, 200);
+    let mb = move |busy: usize, cover: Vec<u8>, soundtrack: bool| {
+        let mut a = answer("Fake Song", "Selftest Artist", len + 800, "fake", "The Fake Album", "1999-05-01", "4");
+        if soundtrack {
+            a["recordings"][0]["releases"][1]["release-group"]["secondary-types"] = json!(["Soundtrack"]);
+        }
+        let mb = FakeMb::start_busy(busy, vec![("fake".into(), a)], vec![("fake".into(), cover)]);
+        *fixmeta::MB_BASE.lock().unwrap() = Some(mb.base.clone());
+        *fixmeta::CAA_BASE.lock().unwrap() = Some(mb.base.clone());
+        *MB.lock().unwrap() = Some(mb);
+    };
+    let last_look = |a: &App| a.dl.snapshot().last().map(|j| a.dl.look(j.id)).unwrap_or_default();
+    let has_album = |a: &App, file: &str| saved(a, file).is_some_and(|f| info(&f.to_string_lossy()).album == "The Fake Album");
+    let mut v = Vec::new();
+    let c = cover.clone();
+    v.push(setup("a stand-in MusicBrainz that answers at once", move |_| mb(0, c.clone(), false)));
+    v.push(Step::Click(t("Download music")));
+    v.push(wait_for("the download dialog", 5, |a| a.dl.open));
+    v.extend(get("https://example.com/fake-song", "Fake Song"));
+    v.push(Step::Sees(t("Job running: Fake Song")));
+    v.push(shot("looking-up"));
+    v.push(wait_for("in the library", 40, |a| a.lib.tracks.values().any(|t| t.title == "Fake Song")));
+    v.push(check("right the first time: album, year, track and cover, same title, artist and file name, nothing to undo or to send", {
+        let c = cover.clone();
+        move |a| {
+            let t = a.lib.tracks.values().find(|t| t.title == "Fake Song").unwrap();
+            let i = info(&t.path);
+            ensure((t.album.as_str(), i.year, i.track_no) == ("The Fake Album", Some(1999), Some(4)) && i.cover.as_ref() == Some(&c), || format!("{:?}", (&t.album, i.year, i.track_no)))?;
+            ensure(t.artist == "Selftest Artist" && t.path.ends_with("Selftest Artist - Fake Song.mp3"), || t.path.clone())?;
+            ensure(fixmeta::history(&a.dir).is_empty(), || "a fix was recorded".into())
+        }
+    }));
+    v.push(Step::Sees(t("Job: Fake Song — Added to Unsorted • album: The Fake Album, 1999")));
+    v.push(shot("album-found"));
+
+    // Overloaded for about 15 s: the song does not wait for it.
+    let c = cover.clone();
+    v.push(setup("the file goes; MusicBrainz is overloaded for a while", move |a| {
+        let f = saved(a, "Fake Song").unwrap();
+        std::fs::remove_file(f).unwrap();
+        a.rescan();
+        mb(6, c.clone(), false);
+    }));
+    v.push(wait_for("read again", 20, |a| !a.scanning && !a.lib.tracks.values().any(|t| t.title == "Fake Song")));
+    v.extend(get("https://example.com/fake-song", "Fake Song"));
+    v.push(wait_for("saved without waiting any longer", 20, move |a| last_look(a) == Look::Later && saved(a, "Fake Song").is_some()));
+    v.push(check("as before for now, and remembered on disk", move |a| ensure(!has_album(a, "Fake Song") && a.dir.join("albums-later.json").exists(), || "already written, or not kept".into())));
+    v.push(Step::Sees(t("Job: Fake Song — Added to Unsorted • album still being looked up")));
+    v.push(shot("saved-still-looking"));
+    v.push(wait_for("the album comes later on its own", 60, |a| a.lib.tracks.values().any(|t| t.title == "Fake Song" && t.album == "The Fake Album")));
+    v.push(check("known to the phone sync, not offered to undo, nothing left waiting; one question a second", move |a| {
+        ensure(fixmeta::history(&a.dir).len() == 1 && fixmeta::last_fix_size(&a.dir) == 0, || format!("{:?}", fixmeta::history(&a.dir)))?;
+        ensure(!a.dir.join("albums-later.json").exists(), || "still on the list".into())?;
+        let s = MB.lock().unwrap().as_ref().unwrap().searches();
+        let gaps: Vec<u128> = s.windows(2).map(|w| w[1].duration_since(w[0]).as_millis()).collect();
+        ensure(s.len() >= 7 && gaps.iter().all(|g| *g >= 1000), || format!("gaps {gaps:?} ms"))
+    }));
+    v.push(shot("album-came-later"));
+
+    // A doubtful record, then the setting off: the source's album and picture stay.
+    let c = cover.clone();
+    v.push(setup("only a soundtrack has it", move |a| {
+        std::fs::remove_file(saved(a, "Fake Song").unwrap()).unwrap();
+        a.rescan();
+        mb(0, c.clone(), true);
+    }));
+    v.push(wait_for("read again", 20, |a| !a.scanning && !a.lib.tracks.values().any(|t| t.title == "Fake Song")));
+    v.extend(get("https://example.com/fake-song", "Fake Song"));
+    v.push(wait_for("in the library", 40, |a| a.lib.tracks.values().any(|t| t.title == "Fake Song")));
+    v.push(check("no album written, no question asked", move |a| ensure(!has_album(a, "Fake Song") && last_look(a) == Look::Nothing && !a.fix.open, || format!("{:?}", last_look(a)))));
+    v.push(Step::Sees(t("Job: Fake Song — Added to Unsorted")));
+    v.push(Step::Click(t("Close downloads")));
+    v.push(setup("Settings", |a| a.open(Route::Settings)));
+    v.push(Step::Scroll(t("Page"), 500.0));
+    v.push(Step::Wait(secs(1)));
+    v.push(shot("setting"));
+    v.push(Step::Click(t("Album lookup")));
+    v.push(check("switched off", |a| ensure(!a.prefs.album_lookup, || "still on".into())));
+    v.push(setup("a new stand-in, the file gone", move |a| {
+        std::fs::remove_file(saved(a, "Fake Song").unwrap()).unwrap();
+        a.rescan();
+        mb(0, cover.clone(), false);
+    }));
+    v.push(wait_for("read again", 20, |a| !a.scanning && !a.lib.tracks.values().any(|t| t.title == "Fake Song")));
+    v.push(Step::Click(t("Download music")));
+    v.push(wait_for("the download dialog", 5, |a| a.dl.open));
+    v.extend(get("https://example.com/fake-song", "Fake Song"));
+    v.push(wait_for("in the library", 40, |a| a.lib.tracks.values().any(|t| t.title == "Fake Song")));
+    v.push(check("nothing asked, nothing written", move |a| {
+        let n = MB.lock().unwrap().as_ref().unwrap().searches().len();
+        ensure(n == 0 && !has_album(a, "Fake Song"), || format!("{n} searches"))
     }));
     v.push(setup("the stand-in stops", |_| {
         *fixmeta::MB_BASE.lock().unwrap() = None;

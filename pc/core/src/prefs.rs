@@ -37,6 +37,8 @@ pub struct Prefs {
     pub sorts: BTreeMap<String, String>,
     /// Player volume, 0..1.
     pub volume: f32,
+    /// Downloaded songs get their album, year and cover from MusicBrainz when the match is sure.
+    pub album_lookup: bool,
     /// yt-dlp / ffmpeg executables; empty: looked up on PATH.
     pub ytdlp_path: String,
     pub ffmpeg_path: String,
@@ -89,6 +91,7 @@ impl Default for Prefs {
             fewer_repeats: true,
             sorts: BTreeMap::new(),
             volume: 0.8,
+            album_lookup: true,
             ytdlp_path: String::new(),
             ffmpeg_path: String::new(),
             ui: UiPrefs::default(),

@@ -6,13 +6,17 @@ import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import android.util.Log
+import com.mediadrop.music.MusicApp
+import com.mediadrop.music.sync.TagWriter
 import com.yausername.ffmpeg.FFmpeg
 import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLRequest
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
@@ -59,7 +63,8 @@ data class DownloadItem(
  * Searches YouTube Music and downloads a song as a tagged MP3 into the music folder, with
  * yt-dlp and ffmpeg running on the phone (youtubedl-android).
  */
-class Downloader(private val context: Context) {
+class Downloader(private val app: MusicApp) {
+    private val context: Context = app
     private val initLock = Mutex()
     private var initialized = false
     private val sp = context.getSharedPreferences("downloader", Context.MODE_PRIVATE)
@@ -153,13 +158,17 @@ class Downloader(private val context: Context) {
     /**
      * Downloads [song] as `Artist - Title.mp3` into [folder] (an absolute path in shared
      * storage) and returns the saved file's path. [onProgress] gets 0..1 and a stage label.
+     * [album]: its album being looked up meanwhile; written into the file when the answer is
+     * there (or comes within a moment), else left to [AlbumLookup.later].
      */
     suspend fun download(
         item: DownloadItem,
         folder: String,
         processId: String,
+        album: AlbumLookup.Session?,
+        cancelled: () -> Boolean,
         onProgress: (Float, String) -> Unit,
-    ): String {
+    ): Saved {
         onProgress(0f, "Preparing…")
         var song = item
         if (song.source == null) {
@@ -191,16 +200,56 @@ class Downloader(private val context: Context) {
                 }
                 val mp3 = work.listFiles()?.firstOrNull { it.extension.equals("mp3", true) }
                     ?: throw IllegalStateException("yt-dlp produced no MP3")
+                val length = album?.let { lengthOf(mp3) }
+                if (length != null) album.length.complete(length)
                 onProgress(0.92f, "Adding cover…")
                 val cover = squareCover(song.coverUrl)
                 val tagged = File(work, "tagged.mp3")
                 Id3.write(mp3, tagged, song.title, song.artist, song.album, cover)
+                val answer = if (length == null) null else withTimeoutOrNull(AlbumLookup.SHORT_WAIT_MS) {
+                    while (!album.answer.isCompleted && !cancelled()) delay(50)
+                    if (album.answer.isCompleted) album.answer.await() else null
+                }
+                if (cancelled()) throw IllegalStateException("Cancelled")
+                val match = answer?.getOrNull()
+                val full = match?.let { m -> runCatching { withAlbum(tagged, m, song.album) }.onFailure { Log.w(TAG, "Album not written", it) }.getOrNull() }
                 onProgress(0.97f, "Saving…")
-                val name = fileName(song)
-                save(tagged, folder, name).also { onProgress(1f, "Done") }
+                val path = save(full ?: tagged, folder, fileName(song))
+                onProgress(1f, "Done")
+                if (length != null && (answer == null || answer.isFailure))
+                    app.albums.later(AlbumLookup.Late(path, song.title, song.artist, length, album.takeIf { answer == null }))
+                Saved(path, if (full != null) match.text else null, late = length != null && (answer == null || answer.isFailure))
             } finally {
                 work.deleteRecursively()
             }
+        }
+    }
+
+    /** [album]: "Violator, 1990" when it was written; [late]: still being looked up. */
+    class Saved(val path: String, val album: String?, val late: Boolean)
+
+    private fun lengthOf(mp3: File): Long? {
+        val mmr = android.media.MediaMetadataRetriever()
+        return try {
+            mmr.setDataSource(mp3.path)
+            mmr.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull()
+        } catch (_: RuntimeException) {
+            null
+        } finally {
+            runCatching { mmr.release() }
+        }
+    }
+
+    /** A copy of [song] with [m] in its tag, or null when it is not sure for it. */
+    private fun withAlbum(song: File, m: AlbumLookup.Match, sourceAlbum: String): File? {
+        if (!AlbumMatch.sure(sourceAlbum, m.found)) return null
+        val old = TagWriter.readTag(song)
+        val tag = TagWriter.edit(old, m.edit())
+        val (a, b) = TagWriter.frames(old) to TagWriter.frames(tag)
+        check(listOf("TIT2", "TPE1").all { TagWriter.text(a, it) == TagWriter.text(b, it) }) { "title or artist would change" }
+        return File(song.path + ".album").also {
+            TagWriter.write(song, tag, it)
+            check(TagWriter.sameAudio(song, it)) { "the sound differs" }
         }
     }
 

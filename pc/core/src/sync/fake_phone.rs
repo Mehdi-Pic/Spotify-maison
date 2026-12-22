@@ -5,7 +5,7 @@
 //! purpose: it listens on 127.0.0.1 and on free ports (the discovery answer gives the real one),
 //! keeps likes/playlists/stats in memory, and can cut a transfer short to test lost connections.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::{BufReader, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
@@ -18,6 +18,7 @@ use serde_json::{json, Value};
 
 use super::{pair, AUDIO, DISCOVER};
 use crate::backup;
+use crate::fixmeta;
 use crate::model::Library;
 use crate::playlists::UserPlaylists;
 use crate::prefs::Prefs;
@@ -55,6 +56,108 @@ pub struct PhoneData {
     pub request: Option<String>,
     /// The nonce of the last request: `X-MediaDrop-Auth` holds for it only.
     pub nonce: String,
+    /// Answer 404 to /tags, like the phone app before "Fix metadata" reached it.
+    pub no_tags: bool,
+    /// Path -> the fix it has.
+    pub fixes: BTreeMap<String, String>,
+    /// Path -> the file as it was before its first fix (the real app keeps the old ID3 tag).
+    pub originals: HashMap<String, Vec<u8>>,
+    /// Path -> (fix, body) kept until [`PhoneData::apply_waiting`].
+    pub waiting: BTreeMap<String, (String, Vec<u8>)>,
+    /// Songs Android asks the user about before they change (copied there by cable).
+    pub not_ours: Vec<String>,
+    pub playing: Option<String>,
+}
+
+/// What the PC's `tags::body` says.
+struct TagsBody {
+    rev: String,
+    undo: bool,
+    key: String,
+    edit: fixmeta::Edit,
+}
+
+fn parse_tags_body(body: &[u8]) -> Option<TagsBody> {
+    let nl = body.iter().position(|b| *b == b'\n')?;
+    let v: Value = serde_json::from_slice(&body[..nl]).ok()?;
+    let cover = &body[nl + 1..];
+    let undo = v["undo"].as_bool()?;
+    // A missing value is left alone by a fix, removed by an undo.
+    fn field<T>(value: Option<T>, undo: bool) -> Option<Option<T>> {
+        (value.is_some() || undo).then_some(value)
+    }
+    Some(TagsBody {
+        rev: v["rev"].as_str()?.into(),
+        undo,
+        key: v["key"].as_str()?.into(),
+        edit: fixmeta::Edit {
+            album: field(v["album"].as_str().map(str::to_string), undo),
+            date: field(v["date"].as_str().map(str::to_string), undo),
+            track_no: field(v["track"].as_u64().map(|n| n as u32), undo),
+            fronts: match cover.is_empty() {
+                true => undo.then(Vec::new),
+                false => Some(vec![(v["cover_mime"].as_str().unwrap_or("image/jpeg").into(), cover.to_vec())]),
+            },
+        },
+    })
+}
+
+impl PhoneData {
+    /// `TagFixer.receive`: "written", "same" or "waiting", or why not.
+    fn receive_tags(&mut self, rel: &str, body: Vec<u8>, allowed: bool) -> Result<&'static str, String> {
+        let t = parse_tags_body(&body).ok_or("bad tags")?;
+        let file = resolve(&self.root, Some(&rel.to_string())).filter(|f| f.is_file()).ok_or("no such file")?;
+        let song = |k: &str| k.rsplit_once('|').map(|(s, _)| s.to_string());
+        if crate::scanner::identity(&file).and_then(|k| song(&k)) != song(&t.key) {
+            return Err("the phone has another song under this name".into());
+        }
+        // Nothing to put back: the fix never got past waiting.
+        if t.undo && !self.fixes.contains_key(rel) {
+            self.waiting.remove(rel);
+            return Ok("same");
+        }
+        if self.playing.as_deref() == Some(rel) || (!allowed && self.not_ours.iter().any(|p| p == rel)) {
+            self.waiting.insert(rel.into(), (t.rev, body));
+            return Ok("waiting");
+        }
+        // Sent whole with its fix: the values are there, and there is no older tag to keep.
+        let now = fixmeta::raw_tags(&file)?;
+        let same = t.edit.album.as_ref().is_none_or(|a| *a == now.album)
+            && t.edit.date.as_ref().is_none_or(|d| *d == now.date)
+            && t.edit.track_no.is_none_or(|n| n == now.track_no)
+            && t.edit.fronts.as_ref().is_none_or(|f| f.first().map(|c| &c.1) == now.cover.as_ref().map(|c| &c.1));
+        if same && !t.undo {
+            self.waiting.remove(rel);
+            self.fixes.insert(rel.into(), t.rev);
+            return Ok("same");
+        }
+        let before = std::fs::read(&file).map_err(|e| e.to_string())?;
+        let mtime = file.metadata().and_then(|m| m.modified()).map_err(|e| e.to_string())?;
+        match self.originals.get(rel).filter(|_| t.undo) {
+            Some(old) => {
+                std::fs::write(&file, old).map_err(|e| e.to_string())?;
+                File::options().write(true).open(&file).and_then(|f| f.set_modified(mtime)).map_err(|e| e.to_string())?;
+            }
+            None => fixmeta::write(&file, &t.edit)?,
+        }
+        self.waiting.remove(rel);
+        if t.undo {
+            self.fixes.remove(rel);
+            self.originals.remove(rel);
+        } else {
+            self.fixes.insert(rel.into(), t.rev);
+            self.originals.entry(rel.into()).or_insert(before);
+        }
+        self.log(format!("New album and cover: {rel}"));
+        Ok("written")
+    }
+
+    /// The user allowed the changes, and no song is playing.
+    pub fn apply_waiting(&mut self) -> usize {
+        self.playing = None;
+        let all: Vec<(String, Vec<u8>)> = self.waiting.iter().map(|(p, (_, b))| (p.clone(), b.clone())).collect();
+        all.into_iter().filter(|(p, b)| self.receive_tags(p, b.clone(), true).is_ok()).count()
+    }
 }
 
 impl PhoneData {
@@ -115,6 +218,12 @@ impl FakePhone {
             pairing: None,
             request: None,
             nonce: String::new(),
+            no_tags: false,
+            fixes: BTreeMap::new(),
+            originals: HashMap::new(),
+            waiting: BTreeMap::new(),
+            not_ours: Vec::new(),
+            playing: None,
         }));
         let stop = Arc::new(AtomicBool::new(false));
         let server = TcpListener::bind("127.0.0.1:0")?;
@@ -401,6 +510,20 @@ fn handle(sock: TcpStream, data: &Mutex<PhoneData>, code: &str) {
                     json_out(&mut out, &json!({ "ok": true, "liked": r.liked, "playlists": r.playlists }), 200);
                 }
                 Err(e) => error(&mut out, 400, &e),
+            }
+        }
+        "GET /tags" if !data.lock().unwrap().no_tags => {
+            let d = data.lock().unwrap();
+            let waiting: BTreeMap<&String, &String> = d.waiting.iter().map(|(p, (r, _))| (p, r)).collect();
+            json_out(&mut out, &json!({ "songs": d.fixes, "waiting": waiting }), 200);
+        }
+        "POST /tags" if !data.lock().unwrap().no_tags => {
+            let body = read_body(&req, &mut input, 32_000_000, true);
+            let rel = req.query.get("path").cloned().unwrap_or_default();
+            let r = data.lock().unwrap().receive_tags(&rel, body, false);
+            match r {
+                Ok(what) => json_out(&mut out, &json!({ "ok": true, "result": what }), 200),
+                Err(e) => error(&mut out, 409, &e),
             }
         }
         // Pairing again needs the code on the screen: the token alone cannot change it.

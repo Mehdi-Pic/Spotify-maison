@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 
+use super::tags::{parse_tags, Applied, PhoneTags};
 use crate::net::enc;
 
 pub const CODE_HEADER: &str = "X-MediaDrop-Code";
@@ -197,6 +198,21 @@ impl Client {
 
     pub fn post_state(&self, state: &Value) -> Result<Value, SyncError> {
         self.call("POST", "/state", state.to_string().as_bytes())
+    }
+
+    /// Which fix each song of the phone has, or None for a phone app from before `/tags`.
+    pub fn get_tags(&self) -> Result<Option<PhoneTags>, SyncError> {
+        match self.call("GET", "/tags", &[]) {
+            Ok(v) => Ok(Some(parse_tags(&v))),
+            Err(SyncError::Refused(404, _)) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Sends the album, year, track number and cover of `rel` (`tags::body`), not the song.
+    pub fn post_tags(&self, rel: &str, body: &[u8]) -> Result<Applied, SyncError> {
+        let v = self.call("POST", &format!("/tags?path={}", enc(rel)), body)?;
+        Ok(if v["result"].as_str() == Some("waiting") { Applied::Waiting } else { Applied::Done })
     }
 
     /// Downloads `rel` into `tmp`. On any failure `tmp` is removed: no partial file is left.

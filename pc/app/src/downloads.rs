@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use mediadrop_core::download::links::{self, LinkContent};
+use mediadrop_core::download::lookup::{Look, Lookup as AlbumLookup, Pending, Status};
 use mediadrop_core::download::queue::{DownloadJob, DownloadTarget, JobState};
 use mediadrop_core::download::ytdlp::{self, Tools};
 use mediadrop_core::download::{ytmusic, DownloadItem, SongResult};
@@ -49,8 +50,12 @@ pub struct Downloads {
     pub jobs: Arc<Mutex<Vec<DownloadJob>>>,
     next_id: u64,
     running: Option<(u64, Arc<AtomicBool>)>,
-    done_tx: Sender<(u64, Result<PathBuf, String>)>,
-    done_rx: Receiver<(u64, Result<PathBuf, String>)>,
+    done_tx: Sender<(u64, Result<PathBuf, String>, Option<AlbumLookup>)>,
+    done_rx: Receiver<(u64, Result<PathBuf, String>, Option<AlbumLookup>)>,
+    /// How each job's album lookup goes.
+    looks: std::collections::HashMap<u64, Status>,
+    /// Songs saved before their album was found.
+    pub late: Vec<(Pending, AlbumLookup)>,
     work: PathBuf,
     ctx: egui::Context,
 }
@@ -79,6 +84,8 @@ impl Downloads {
             running: None,
             done_tx,
             done_rx,
+            looks: Default::default(),
+            late: Vec::new(),
             work,
             ctx,
         }
@@ -247,13 +254,20 @@ impl Downloads {
         self.update(id, |j| j.state = JobState::Failed { reason });
     }
 
-    /// Runs `job` on a worker thread, into `folder`.
-    pub fn start(&mut self, job: &DownloadJob, tools: Tools, folder: PathBuf) {
+    /// How the album lookup of a job goes.
+    pub fn look(&self, id: u64) -> Look {
+        self.looks.get(&id).map(Status::get).unwrap_or_default()
+    }
+
+    /// Runs `job` on a worker thread, into `folder`; `album`: look its album up meanwhile.
+    pub fn start(&mut self, job: &DownloadJob, tools: Tools, folder: PathBuf, album: bool) {
         let cancel = Arc::new(AtomicBool::new(false));
         self.running = Some((job.id, cancel.clone()));
         self.update(job.id, |j| j.state = JobState::Running { progress: 0.0, stage: "Preparing…".into() });
         let (jobs, tx, ctx, id, item) = (self.jobs.clone(), self.done_tx.clone(), self.ctx.clone(), job.id, job.item.clone());
         let work = self.work.join(format!("dl{id}"));
+        let mut look = album.then(|| AlbumLookup::start(&item.title, &item.artist, item.duration_ms));
+        self.looks.insert(id, look.as_ref().map(|l| l.status.clone()).unwrap_or_default());
         std::thread::Builder::new()
             .name("download".into())
             .spawn(move || {
@@ -269,8 +283,8 @@ impl Downloads {
                         ctx.request_repaint();
                     }
                 };
-                let r = ytdlp::download(&tools, &item, &folder, &work, &cancel, &mut progress);
-                let _ = tx.send((id, r));
+                let r = ytdlp::download(&tools, &item, &folder, &work, &cancel, &mut look, &mut progress);
+                let _ = tx.send((id, r, look));
                 ctx.request_repaint();
             })
             .expect("download thread");
@@ -279,7 +293,7 @@ impl Downloads {
     /// Jobs that just ended: Some(path) when a file was saved.
     pub fn poll_queue(&mut self) -> Vec<(DownloadJob, Option<String>)> {
         let mut out = Vec::new();
-        while let Ok((id, r)) = self.done_rx.try_recv() {
+        while let Ok((id, r, look)) = self.done_rx.try_recv() {
             if self.running.as_ref().is_some_and(|(rid, _)| *rid == id) {
                 self.running = None;
             }
@@ -287,6 +301,11 @@ impl Downloads {
             let saved = match r {
                 Ok(p) if !cancelled => {
                     let path = p.to_string_lossy().into_owned();
+                    let item = self.jobs.lock().unwrap().iter().find(|j| j.id == id).map(|j| j.item.clone());
+                    if let (Some(l), Some(i), Some(ms)) = (look, item, mediadrop_core::scanner::length_ms(&p)) {
+                        l.status.set(Look::Later);
+                        self.late.push((Pending { path: path.clone(), title: i.title, artist: i.artist, duration_ms: ms }, l));
+                    }
                     self.update(id, |j| j.state = JobState::Done { path: path.clone() });
                     Some(path)
                 }

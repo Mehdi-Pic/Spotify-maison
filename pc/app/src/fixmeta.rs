@@ -9,7 +9,6 @@ use std::sync::{mpsc, Arc};
 
 use mediadrop_core::fixmeta::{self, Edit, Found, Info, Song};
 use mediadrop_core::model::Track;
-use mediadrop_core::text::normalize;
 
 /// One song with something to change.
 pub struct Row {
@@ -24,7 +23,7 @@ pub struct Row {
     pub year: bool,
     pub track_no: bool,
     pub cover: bool,
-    /// Ticked by default unless it would replace an album name the file already has.
+    /// Ticked by default only when sure (see `ticked`).
     pub keep: bool,
     pub thumbs: [Option<egui::ColorImage>; 2],
     pub textures: [Option<egui::TextureHandle>; 2],
@@ -91,6 +90,11 @@ fn thumb(bytes: &[u8]) -> Option<egui::ColorImage> {
     Some(egui::ColorImage::from_rgba_unmultiplied([sq.width() as usize, sq.height() as usize], sq.as_raw()))
 }
 
+/// Only what is surely right is ticked: no doubt about the record, and no album name replaced.
+fn ticked(old: &Info, found: &Found) -> bool {
+    fixmeta::sure(&old.album, found)
+}
+
 /// Compares what was found with what the file holds.
 fn compare(t: &Track, found: Found) -> Msg {
     let old = match fixmeta::read_info(Path::new(&t.path)) {
@@ -105,7 +109,7 @@ fn compare(t: &Track, found: Found) -> Msg {
     if !(album || year || track_no || cover) {
         return Msg::Unchanged;
     }
-    let keep = old.album.trim().is_empty() || normalize(&old.album) == normalize(&found.album);
+    let keep = ticked(&old, &found);
     let thumbs = [old.cover.as_deref().and_then(thumb), new_cover.as_deref().and_then(thumb)];
     Msg::Row(Box::new(Row {
         path: t.path.clone(),
@@ -325,7 +329,7 @@ mod tests {
             title: "t".into(),
             artist: "a".into(),
             old: Info { album: old_album.into(), year: Some(1990), track_no: None, cover: None },
-            found: Found { album: "Real Album".into(), year: Some(1990), track_no: Some(4), release: "r".into(), group: "g".into() },
+            found: Found { album: "Real Album".into(), year: Some(1990), track_no: Some(4), release: "r".into(), group: "g".into(), doubt: None },
             new_cover: Some(vec![1, 2, 3]),
             album: true,
             year: false,
@@ -335,6 +339,15 @@ mod tests {
             thumbs: [None, None],
             textures: [None, None],
         }
+    }
+
+    #[test]
+    fn a_doubtful_record_or_a_replaced_album_is_not_ticked() {
+        let r = row("");
+        assert!(ticked(&r.old, &r.found));
+        assert!(!ticked(&r.old, &Found { doubt: Some("a soundtrack".into()), ..r.found.clone() }));
+        assert!(!ticked(&row("My Album").old, &r.found));
+        assert!(ticked(&row("REAL ALBUM").old, &r.found));
     }
 
     #[test]

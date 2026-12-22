@@ -101,6 +101,8 @@ class PlaybackService : MediaSessionService() {
             .setWakeMode(C.WAKE_MODE_LOCAL)
             .build()
         player.addListener(object : Player.Listener {
+            override fun onEvents(player: Player, events: Player.Events) = updateSongsInPlayer()
+
             override fun onPlayerError(error: PlaybackException) {
                 // Skip unplayable (corrupt or missing) files instead of stopping.
                 Log.w(TAG, "Playback error on ${player.currentMediaItem?.mediaId}", error)
@@ -117,6 +119,11 @@ class PlaybackService : MediaSessionService() {
             }
 
             override fun onRepeatModeChanged(repeatMode: Int) = saveQueue()
+
+            /** A place picked while paused is kept too: no other event follows it. */
+            override fun onPositionDiscontinuity(old: Player.PositionInfo, new: Player.PositionInfo, reason: Int) {
+                if (reason == Player.DISCONTINUITY_REASON_SEEK) saveQueue()
+            }
 
             override fun onPlaylistMetadataChanged(mediaMetadata: MediaMetadata) {
                 // The app sets new playlist metadata right before each new queue.
@@ -177,6 +184,7 @@ class PlaybackService : MediaSessionService() {
             app.repository.ready.first { it }
             app.marks.hidden.collect { hidden -> onHiddenChanged(player, hidden) }
         }
+        scope.launch { app.repository.library.collect { refreshQueue() } }
         scope.launch { app.sleepTimer.state.collect(::applySleep) }
         scope.launch { app.prefs.normalize.collect { updateVolume() } }
 
@@ -314,6 +322,26 @@ class PlaybackService : MediaSessionService() {
         updateVolume()
         updateWidget()
         Log.i(TAG, "Queue restored: ${items.size} songs, item $index at ${pos / 1000}s")
+    }
+
+    private fun updateSongsInPlayer() {
+        val open = if (player.playbackState == Player.STATE_IDLE || player.mediaItemCount == 0) emptySet()
+        else listOf(player.currentMediaItemIndex, player.nextMediaItemIndex)
+            .filter { it in 0 until player.mediaItemCount }
+            .mapTo(HashSet()) { player.getMediaItemAt(it).mediaId }
+        app.setSongsInPlayer(open)
+    }
+
+    /** Queued songs show the album and cover the library has now (the sound goes on). */
+    private fun refreshQueue() {
+        for (i in 0 until player.mediaItemCount) {
+            val item = player.getMediaItemAt(i)
+            val now = track(item.mediaId)?.toMediaItem() ?: continue
+            val (a, b) = item.mediaMetadata to now.mediaMetadata
+            if (a.artworkUri == b.artworkUri && a.albumTitle?.toString() == b.albumTitle?.toString()) continue
+            if (removeAfterCurrent.any { it === item }) continue
+            player.replaceMediaItem(i, item.buildUpon().setMediaMetadata(b).build())
+        }
     }
 
     // ---- Queue edits -------------------------------------------------------------------------
@@ -535,6 +563,7 @@ class PlaybackService : MediaSessionService() {
 
     private fun updateWidget() {
         if (!::player.isInitialized) return
+        app.playing = player.playWhenReady
         MusicWidget.update(this, track(player.currentMediaItem?.mediaId), player.playWhenReady)
     }
 
@@ -575,6 +604,8 @@ class PlaybackService : MediaSessionService() {
             release()
         }
         session = null
+        app.playing = false
+        app.setSongsInPlayer(emptySet())
         MusicWidget.update(this, null, false)
         super.onDestroy()
     }

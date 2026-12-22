@@ -394,6 +394,13 @@ impl App {
                         probe::record(ui, &format!("{name}: {text}"), l.rect);
                     });
                 }
+                let mut al = self.prefs.album_lookup;
+                let r = ui.checkbox(&mut al, "Find the album and cover of downloaded songs").on_hover_text("While a song downloads, its album, year, track number and cover are looked up on MusicBrainz. Only a sure match is written; otherwise the song keeps the album and picture of its source. Title, artist and file name never change.");
+                probe::record(ui, "Album lookup", r.rect);
+                if r.changed() {
+                    self.prefs.album_lookup = al;
+                    self.prefs_changed();
+                }
                 if crate::tools::find("yt-dlp", &self.prefs.ytdlp_path).is_none() {
                     ui.label(egui::RichText::new(crate::tools::YTDLP_MISSING).small().color(theme::DANGER));
                 }

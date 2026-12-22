@@ -53,14 +53,17 @@ pub fn drive(which: &[String]) -> i32 {
         prepare_data_dir(&real, &data);
         let prepared = match name {
             "download" => prepare_download(&data),
+            "download-album" => prepare_download(&data).and_then(|()| with_album_lookup(&data)),
             "sync" => prepare_sync(&data),
+            "sync-tags" => prepare_sync_tags(&data),
             "sync-send" => prepare_sync_send(&data),
+            "sync-late-album" => prepare_sync_tags(&data).and_then(|()| with_album_lookup(&data)),
             "sync-from-phone" => prepare_sync(&data),
             "fix-metadata" => prepare_fix(&data),
             "multi-select" => prepare_select(&data),
             "crossfade" | "crossfade-live" => prepare_tones(&data),
             "empty" => prepare_empty(&data),
-            "download-real-live" => prepare_real_download(&data),
+            "download-real-live" | "download-album-live" => prepare_real_download(&data).and_then(|()| with_album_lookup(&data)),
             "sync-from-phone-real-live" => prepare_full_copy(&real, &data),
             _ => Ok(()),
         };
@@ -124,6 +127,8 @@ fn prepare_data_dir(real: &Path, data: &Path) {
     prefs.volume = 0.0;
     // Not paired: the copy must not answer the real phone's requests.
     prefs.pairing = None;
+    // No question to the real MusicBrainz; "download-album" has a stand-in.
+    prefs.album_lookup = false;
     let _ = prefs.save(data);
 }
 
@@ -183,6 +188,31 @@ fn prepare_sync(data: &Path) -> Result<(), String> {
     std::fs::copy(&mp3[0].1, phone.join("Music").join("Rock").join(name(0))).map_err(|e| e.to_string())?;
     std::fs::copy(&mp3[3].1, phone.join("Music").join("Phone downloads").join(name(3))).map_err(|e| e.to_string())?;
     std::fs::write(phone.join("files").join("deleted.txt"), format!("Rock/{}\n", name(1).to_string_lossy())).map_err(|e| e.to_string())?;
+    let _ = std::fs::remove_file(data.join("library.json"));
+    let mut prefs = mediadrop_core::prefs::Prefs::load(data);
+    prefs.root = music.to_string_lossy().into_owned();
+    prefs.save(data).map_err(|e| e.to_string())
+}
+
+/// The albums-and-covers sync: the same ten songs (copies of one, under made-up names) here and on
+/// the fake phone, tagged like the downloader does, without an album.
+fn prepare_sync_tags(data: &Path) -> Result<(), String> {
+    let sound = std::fs::read(&smallest_mp3(1)?[0].1).map_err(|e| e.to_string())?;
+    let mut grey = Vec::new();
+    image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(64, 64, image::Rgb([60, 60, 60])))
+        .write_to(&mut std::io::Cursor::new(&mut grey), image::ImageFormat::Jpeg)
+        .map_err(|e| e.to_string())?;
+    let music = data.join("music");
+    let phone = data.join("phone");
+    std::fs::create_dir_all(phone.join("files")).map_err(|e| e.to_string())?;
+    for dir in [music.join("Rock"), phone.join("Music").join("Rock")] {
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        for i in 1..=10 {
+            let title = format!("Test Song {i:02}");
+            let bytes = mediadrop_core::download::id3::retag(&sound, &title, "Test Artist", "", Some(&grey));
+            std::fs::write(dir.join(format!("Test Artist - {title}.mp3")), bytes).map_err(|e| e.to_string())?;
+        }
+    }
     let _ = std::fs::remove_file(data.join("library.json"));
     let mut prefs = mediadrop_core::prefs::Prefs::load(data);
     prefs.root = music.to_string_lossy().into_owned();
@@ -318,6 +348,12 @@ fn prepare_real_download(data: &Path) -> Result<(), String> {
     let _ = std::fs::remove_file(data.join("library.json"));
     let mut prefs = mediadrop_core::prefs::Prefs::load(data);
     prefs.root = data.join("music").to_string_lossy().into_owned();
+    prefs.save(data).map_err(|e| e.to_string())
+}
+
+fn with_album_lookup(data: &Path) -> Result<(), String> {
+    let mut prefs = mediadrop_core::prefs::Prefs::load(data);
+    prefs.album_lookup = true;
     prefs.save(data).map_err(|e| e.to_string())
 }
 

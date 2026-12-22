@@ -9,7 +9,7 @@ use crate::fixmeta::{Row, Stage};
 use crate::icons::{self, Icon};
 use crate::theme;
 
-const ABOUT: &str = "Album, year, track number and cover from MusicBrainz and the Cover Art Archive. Titles, artists and file names never change, so likes, playlists, stats and the phone still find every song. Only sure matches are shown (same title, artist and length); nothing is written until you click Apply, and “Undo last fix” in Settings puts the old tags back.";
+const ABOUT: &str = "Album, year, track number and cover from MusicBrainz and the Cover Art Archive. Titles, artists and file names never change, so likes, playlists, stats and the phone still find every song. Only songs with the same title, artist and length are shown, and the doubtful ones are not ticked; nothing is written until you click Apply, and “Undo last fix” in Settings puts the old tags back.";
 
 impl App {
     pub(super) fn fix_dialog(&mut self, ctx: &egui::Context) {
@@ -182,7 +182,10 @@ fn row_ui(ui: &mut Ui, r: &mut Row, editable: bool) {
                 change(ui, "Album", r.album, r.old.album.clone(), r.found.album.clone());
                 change(ui, "Year", r.year, year(r.old.year), year(r.found.year));
                 change(ui, "Track", r.track_no, track(r.old.track_no), track(r.found.track_no));
-                if r.album && !r.old.album.trim().is_empty() && !r.keep {
+                if let Some(why) = &r.found.doubt {
+                    let l = ui.label(RichText::new(format!("{} to check: {why}.", if r.keep { "Ticked," } else { "Not ticked," })).color(theme::WARNING).small());
+                    probe::record(ui, &format!("doubt:{}", r.title), l.rect);
+                } else if r.album && !r.old.album.trim().is_empty() && !r.keep {
                     ui.label(RichText::new("Not ticked: it would replace the album name the file has.").color(theme::WARNING).small());
                 }
             });

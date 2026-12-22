@@ -355,7 +355,7 @@ impl Runner {
                 let name = target.resolve(app);
                 let r = find!(name, step);
                 self.say(&format!("click “{name}”"));
-                self.click(r.center(), PointerButton::Primary, 1);
+                self.click(aim(&name, r), PointerButton::Primary, 1);
             }
             Step::ClickAt(ref target, fx) => {
                 let name = target.resolve(app);
@@ -367,7 +367,7 @@ impl Runner {
                 let name = target.resolve(app);
                 let r = find!(name, step);
                 self.say(&format!("double-click “{name}”"));
-                self.click(r.center(), PointerButton::Primary, 2);
+                self.click(aim(&name, r), PointerButton::Primary, 2);
             }
             Step::ClickWith(ref target, mut modifiers) => {
                 let name = target.resolve(app);
@@ -375,26 +375,26 @@ impl Runner {
                 modifiers.command |= modifiers.ctrl;
                 self.say(&format!("click “{name}” with {modifiers:?}"));
                 self.pending.push_back(vec![Event::ModifiersChanged(modifiers)]);
-                self.click(r.center(), PointerButton::Primary, 1);
+                self.click(aim(&name, r), PointerButton::Primary, 1);
                 self.pending.push_back(vec![Event::ModifiersChanged(Modifiers::NONE)]);
             }
             Step::RightClick(ref target) => {
                 let name = target.resolve(app);
                 let r = find!(name, step);
                 self.say(&format!("right-click “{name}”"));
-                self.click(r.center(), PointerButton::Secondary, 1);
+                self.click(aim(&name, r), PointerButton::Secondary, 1);
             }
             Step::Hover(ref target) => {
                 let name = target.resolve(app);
                 let r = find!(name, step);
                 self.say(&format!("hover “{name}”"));
-                self.pending.push_back(vec![Event::PointerMoved(r.center())]);
-                self.pending.push_back(vec![Event::PointerMoved(r.center())]);
+                self.pending.push_back(vec![Event::PointerMoved(aim(&name, r))]);
+                self.pending.push_back(vec![Event::PointerMoved(aim(&name, r))]);
                 self.settle = 2;
             }
             Step::Drag(ref from, ref to) => {
                 let (fname, tname) = (from.resolve(app), to.resolve(app));
-                let a = find!(fname, step).center();
+                let a = aim(&fname, find!(fname, step));
                 let b = find!(tname, step).center();
                 self.say(&format!("drag “{fname}” onto “{tname}”"));
                 self.pending.push_back(vec![Event::PointerMoved(a)]);
@@ -415,7 +415,7 @@ impl Runner {
                 let name = target.resolve(app);
                 let r = find!(name, step);
                 self.say(&format!("scroll {dy} over “{name}”"));
-                self.pending.push_back(vec![Event::PointerMoved(r.center())]);
+                self.pending.push_back(vec![Event::PointerMoved(aim(&name, r))]);
                 self.pending.push_back(vec![Event::MouseWheel {
                     unit: egui::MouseWheelUnit::Point,
                     delta: egui::vec2(0.0, -dy),
@@ -552,6 +552,16 @@ impl Runner {
             self.pending.push_back(vec![press(p, button, false)]);
         }
         self.settle = 3;
+    }
+}
+
+/// Where a person would point: the middle, but on a song's row its title, since its middle may be
+/// the link to its album.
+fn aim(name: &str, r: Rect) -> Pos2 {
+    if name.contains(" — ") && r.width() > 500.0 && r.height() < 80.0 {
+        Pos2::new(r.left() + 110.0, r.top() + r.height() * 0.35)
+    } else {
+        r.center()
     }
 }
 

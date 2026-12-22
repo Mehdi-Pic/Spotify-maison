@@ -214,6 +214,11 @@ pub fn identity_as(read: &Path, named: &Path) -> Option<String> {
     Some(crate::text::track_key(&artist, &title, file.properties().duration().as_millis() as i64))
 }
 
+/// The song's length as the scanner sees it.
+pub fn length_ms(path: &Path) -> Option<i64> {
+    lofty::read_from_path(path).ok().map(|f| f.properties().duration().as_millis() as i64)
+}
+
 /// Title and artist: from the tag the scanner reads, else from "Artist - Title" in the file name.
 fn names(file: &lofty::file::TaggedFile, path: &Path) -> (String, String) {
     let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();

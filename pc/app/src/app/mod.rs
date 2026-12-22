@@ -127,6 +127,9 @@ pub struct App {
     norm_asked: HashSet<String>,
     pub dl: crate::downloads::Downloads,
     pub fix: crate::fixmeta::Fix,
+    pub late: crate::late_albums::LateAlbums,
+    /// Songs the last sync copied from the phone, until the library has read them.
+    pub(crate) arrived: Vec<String>,
     /// The notification-area icon (None in the unit tests).
     pub tray: Option<crate::tray::Tray>,
     /// The big window is hidden (closed to the icon, or the mini player is showing).
@@ -192,6 +195,8 @@ impl App {
             now_cover: None,
             dl: crate::downloads::Downloads::new(ctx.clone(), dir.join("cache").join("download")),
             fix: crate::fixmeta::Fix::new(ctx.clone(), &dir),
+            arrived: Vec::new(),
+            late: crate::late_albums::LateAlbums::start(ctx.clone(), dir.clone(), prefs.album_lookup),
             pending_adds: Vec::new(),
             file_tx,
             file_rx,

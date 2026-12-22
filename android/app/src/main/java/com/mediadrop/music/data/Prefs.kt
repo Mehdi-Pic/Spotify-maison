@@ -43,6 +43,10 @@ class Prefs(context: Context) {
     /** Same loudness for every song (see Loudness). */
     val normalize: StateFlow<Boolean> = _normalize.asStateFlow()
 
+    private val _albumLookup = MutableStateFlow(sp.getBoolean(KEY_ALBUM_LOOKUP, true))
+    /** Downloaded songs get their album, year and cover from MusicBrainz when the match is sure. */
+    val albumLookup: StateFlow<Boolean> = _albumLookup.asStateFlow()
+
     private val _fewerRepeats = MutableStateFlow(sp.getBoolean(KEY_FEWER_REPEATS, true))
     /** Shuffle spreads artists and plays recently heard songs later (see Shuffle); off: purely random. */
     val fewerRepeats: StateFlow<Boolean> = _fewerRepeats.asStateFlow()
@@ -156,6 +160,11 @@ class Prefs(context: Context) {
         _pairing.value = p
     }
 
+    fun setAlbumLookup(on: Boolean) {
+        sp.edit().putBoolean(KEY_ALBUM_LOOKUP, on).apply()
+        _albumLookup.value = on
+    }
+
     fun setNormalize(on: Boolean) {
         sp.edit().putBoolean(KEY_NORMALIZE, on).apply()
         _normalize.value = on
@@ -218,6 +227,7 @@ class Prefs(context: Context) {
         private const val KEY_SHOW_HIDDEN = "show_hidden"
         private const val KEY_PENDING_DELETE = "pending_delete"
         private const val KEY_NORMALIZE = "normalize"
+        private const val KEY_ALBUM_LOOKUP = "album_lookup"
         private const val KEY_FEWER_REPEATS = "fewer_repeats"
         private const val KEY_SORTS = "sorts"
         private const val KEY_PHONE_ID = "phone_id"

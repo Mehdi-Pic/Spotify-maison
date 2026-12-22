@@ -4,6 +4,7 @@
 
 pub mod id3;
 pub mod links;
+pub mod lookup;
 pub mod queue;
 pub mod ytdlp;
 pub mod ytmusic;

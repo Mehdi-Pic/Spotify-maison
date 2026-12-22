@@ -6,12 +6,14 @@
 //! phone app (its deletion log) go to the PC's recycle bin, then the log is acknowledged. Paths
 //! on both sides are left alone, whatever their sizes. Likes, playlists and stats travel in the
 //! backup format: the PC merges the phone's into its own, then posts the result back, so both end
-//! with the same. Merges only add: an un-like or a deleted playlist does not travel.
+//! with the same, the newest change winning. Songs fixed here ("Fix metadata") get the same album
+//! and cover on the phone (`tags`).
 
 pub mod fake_phone;
 pub mod http;
 pub mod lan;
 pub mod pair;
+pub mod tags;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
@@ -287,11 +289,13 @@ pub struct Plan {
     /// Deleted in the phone app, but not moved to the recycle bin by a sync started from the phone
     /// (too many: see `pair::unattended`).
     pub held_back: Vec<String>,
+    /// Albums and covers fixed on this PC, for the phone's copies.
+    pub tags: tags::TagPlan,
 }
 
 impl Plan {
     pub fn is_empty(&self) -> bool {
-        self.send.is_empty() && self.fetch.is_empty() && self.trash.is_empty() && self.ack_only.is_empty()
+        self.send.is_empty() && self.fetch.is_empty() && self.trash.is_empty() && self.ack_only.is_empty() && self.tags.updates.is_empty()
     }
 
     pub fn bytes(&self) -> u64 {
@@ -469,6 +473,14 @@ pub struct Report {
     pub error: Option<String>,
     /// Deletions left for a sync from the PC (a sync started from the phone found too many).
     pub held_back: Vec<String>,
+    /// Songs whose album and cover were updated (or put back) on the phone.
+    pub tagged: Vec<String>,
+    /// Sent, but kept by the phone for later: the user must allow it, or the song is playing.
+    pub tags_waiting: usize,
+    /// The phone refused or could not write these.
+    pub tags_failed: Vec<(String, String)>,
+    /// Fixed songs left alone: the phone app is too old.
+    pub tags_old_app: usize,
 }
 
 impl Report {
@@ -488,6 +500,18 @@ impl Report {
                 n(self.trashed.len())
             ),
         };
+        if !self.tagged.is_empty() {
+            s.push_str(&format!("; album and cover updated on the phone for {}", n(self.tagged.len())));
+        }
+        if self.tags_waiting > 0 {
+            s.push_str(&format!("; {} waiting on the phone for a new album and cover", n(self.tags_waiting)));
+        }
+        if !self.tags_failed.is_empty() {
+            s.push_str(&format!("; album and cover not updated for {}", n(self.tags_failed.len())));
+        }
+        if self.tags_old_app > 0 {
+            s.push_str(&format!("; update the phone app to get the new albums and covers ({})", n(self.tags_old_app)));
+        }
         if let Some(g) = self.pc_gained {
             s.push_str(&format!("; the PC gained {}", g.describe()));
         }
@@ -534,7 +558,7 @@ pub fn run_files_only(client: &Client, root: &Path, work: &Path, plan: &Plan, ho
 }
 
 fn run_with(client: &Client, root: &Path, work: &Path, plan: &Plan, hooks: &mut dyn Hooks, cancel: &AtomicBool, state: bool) -> Report {
-    let mut r = Report { held_back: plan.held_back.clone(), ..Report::default() };
+    let mut r = Report { held_back: plan.held_back.clone(), tags_waiting: plan.tags.waiting, tags_old_app: plan.tags.old_app, ..Report::default() };
     if let Err(e) = steps(client, root, work, plan, hooks, cancel, &mut r, state) {
         r.error = Some(e.to_string());
     }
@@ -628,7 +652,33 @@ fn steps(client: &Client, root: &Path, work: &Path, plan: &Plan, hooks: &mut dyn
         }
     }
 
-    // 4. Likes, playlists, stats.
+    // 4. Albums and covers fixed on this PC: the tags only.
+    for (i, u) in plan.tags.updates.iter().enumerate() {
+        stop()?;
+        hooks.progress(&format!("Updating album and cover on the phone ({} of {}): {}", i + 1, plan.tags.updates.len(), u.path), done, total);
+        let res = match tags::body(&u.local, &u.rev, u.undo) {
+            Ok(b) => client.post_tags(&u.path, &b),
+            Err(e) => {
+                r.tags_failed.push((u.path.clone(), e));
+                continue;
+            }
+        };
+        match res {
+            Ok(tags::Applied::Done) => r.tagged.push(u.path.clone()),
+            Ok(tags::Applied::Waiting) => r.tags_waiting += 1,
+            Err(SyncError::Refused(_, e)) => r.tags_failed.push((u.path.clone(), e)),
+            Err(e) => return Err(e),
+        }
+    }
+    // A fixed song that was just sent whole has its new tags already: the phone only notes the fix,
+    // so an undo here reaches it later. Nothing to say if that fails: the next sync does it.
+    for k in plan.tags.known.iter().filter(|k| r.sent.iter().any(|s| key(s) == key(&k.path))) {
+        if let Ok(b) = tags::body(&root.join(&k.path), &k.rev, false) {
+            let _ = client.post_tags(&k.path, &b);
+        }
+    }
+
+    // 5. Likes, playlists, stats.
     stop()?;
     hooks.progress("Merging likes, playlists and stats…", total, total);
     match if state { client.get_state()? } else { None } {
@@ -649,7 +699,7 @@ fn steps(client: &Client, root: &Path, work: &Path, plan: &Plan, hooks: &mut dyn
         },
     }
 
-    // 5. The phone rescans its library (and shows the summary).
+    // 6. The phone rescans its library (and shows the summary).
     client.done(&r.summary())?;
     hooks.progress("Done", total, total);
     Ok(())

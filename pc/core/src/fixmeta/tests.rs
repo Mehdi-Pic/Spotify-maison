@@ -141,6 +141,10 @@ fn a_failed_write_leaves_the_file_and_no_undo_entry() {
 
 // ---- Matching ----
 
+fn pick(title: &str, artist: &str, duration_ms: i64, answer: &Value) -> Option<Found> {
+    choose(&song(title, artist, duration_ms), answer, &Value::Null)
+}
+
 fn rec(title: &str, artist: &str, length: i64, releases: Value) -> Value {
     json!({"title": title, "length": length, "artist-credit": [{"name": artist, "joinphrase": ""}], "releases": releases})
 }
@@ -162,7 +166,7 @@ fn the_original_album_wins_over_compilations_and_singles() {
             rel("live", "Live!", "1995", "Album", &["Live"], "3"),
         ])),
     ]});
-    let f = choose("Roxanne (Official Video)", "The Police", 192_400, &answer).unwrap();
+    let f = pick("Roxanne (Official Video)", "The Police", 192_400, &answer).unwrap();
     assert_eq!(("Outlandos d'Amour", Some(1978), Some(7), "orig"), (f.album.as_str(), f.year, f.track_no, f.release.as_str()));
 }
 
@@ -170,17 +174,21 @@ fn the_original_album_wins_over_compilations_and_singles() {
 fn a_doubtful_match_gives_nothing() {
     let answer = |title: &str, artist: &str, len: i64| json!({"recordings": [rec(title, artist, len, json!([rel("a", "Album", "2000", "Album", &[], "1")]))]});
     // Right song.
-    assert!(choose("Halo", "Beyoncé", 261_000, &answer("Halo", "Beyonce", 261_500)).is_some());
+    assert!(pick("Halo", "Beyoncé", 261_000, &answer("Halo", "Beyonce", 261_500)).is_some());
     // Featured artists in the file are fine; the first one must be credited.
-    assert!(choose("Photo ID", "Remi Wolf, Dominic Fike", 200_000, &answer("Photo ID", "Remi Wolf", 200_000)).is_some());
+    assert!(pick("Photo ID", "Remi Wolf, Dominic Fike", 200_000, &answer("Photo ID", "Remi Wolf", 200_000)).is_some());
     // Too long a gap, another title, another artist.
-    assert!(choose("Halo", "Beyoncé", 261_000, &answer("Halo", "Beyoncé", 266_000)).is_none());
-    assert!(choose("Halo", "Beyoncé", 261_000, &answer("Halo Remix", "Beyoncé", 261_000)).is_none());
-    assert!(choose("Halo", "Beyoncé", 261_000, &answer("Halo", "Haloo", 261_000)).is_none());
+    assert!(pick("Halo", "Beyoncé", 261_000, &answer("Halo", "Beyoncé", 266_000)).is_none());
+    assert!(pick("Halo", "Beyoncé", 261_000, &answer("Halo Remix", "Beyoncé", 261_000)).is_none());
+    assert!(pick("Halo", "Beyoncé", 261_000, &answer("Halo", "Haloo", 261_000)).is_none());
     // No length known, or only a compilation.
-    assert!(choose("Halo", "Beyoncé", 261_000, &json!({"recordings": [{"title": "Halo", "artist-credit": [{"name": "Beyoncé"}], "releases": [rel("a", "A", "2008", "Album", &[], "1")]}]})).is_none());
-    assert!(choose("Halo", "Beyoncé", 261_000, &json!({"recordings": [rec("Halo", "Beyoncé", 261_000, json!([rel("c", "Hits", "2010", "Album", &["Compilation"], "1")]))]})).is_none());
-    assert!(choose("Halo", "Beyoncé", 261_000, &json!({})).is_none());
+    assert!(pick("Halo", "Beyoncé", 261_000, &json!({"recordings": [{"title": "Halo", "artist-credit": [{"name": "Beyoncé"}], "releases": [rel("a", "A", "2008", "Album", &[], "1")]}]})).is_none());
+    assert!(pick("Halo", "Beyoncé", 261_000, &json!({"recordings": [rec("Halo", "Beyoncé", 261_000, json!([rel("c", "Hits", "2010", "Album", &["Compilation"], "1")]))]})).is_none());
+    assert!(pick("Halo", "Beyoncé", 261_000, &json!({})).is_none());
+    // A leading "The", or a comma in the name.
+    assert!(pick("Pump It", "Black Eyed Peas", 213_000, &answer("Pump It", "The Black Eyed Peas", 213_000)).is_some());
+    assert!(pick("See You Again", "Tyler, The Creator, Kali Uchis", 180_000, &answer("See You Again", "Tyler, the Creator", 180_000)).is_some());
+    assert!(pick("See You Again", "Tyler, The Creator", 180_000, &answer("See You Again", "Tyler Joe", 180_000)).is_none());
 }
 
 #[test]
@@ -226,15 +234,16 @@ fn an_lp_side_takes_its_number_from_the_next_release() {
         rel("lp", "Outlandos d'Amour", "1978", "Album", &[], "A3"),
         rel("cd", "Outlandos d'Amour", "1984", "Album", &[], "3"),
     ]))]});
-    let f = choose("Roxanne", "The Police", 192_000, &answer).unwrap();
+    let f = pick("Roxanne", "The Police", 192_000, &answer).unwrap();
     assert_eq!(("lp", Some(1978), Some(3)), (f.release.as_str(), f.year, f.track_no));
-    // Numbered by side on the first one: what most releases say.
-    let answer = json!({"recordings": [rec("Enjoy the Silence", "Depeche Mode", 255_000, json!([
+    // Numbered by side on the first one: its place on the whole disc.
+    let mut answer = json!({"recordings": [rec("Enjoy the Silence", "Depeche Mode", 255_000, json!([
         rel("lp", "Violator", "1990-03-19", "Album", &[], "1"),
         rel("cd", "Violator", "1990-03-20", "Album", &[], "6"),
         rel("cd2", "Violator", "2006", "Album", &[], "6"),
     ]))]});
-    assert_eq!(Some(6), choose("Enjoy the Silence", "Depeche Mode", 255_000, &answer).unwrap().track_no);
+    answer["recordings"][0]["releases"][0]["media"][0]["track-offset"] = json!(5);
+    assert_eq!(Some(6), pick("Enjoy the Silence", "Depeche Mode", 255_000, &answer).unwrap().track_no);
 }
 
 #[test]
@@ -244,14 +253,14 @@ fn someone_elses_record_only_when_the_song_came_out_on_it() {
         r["artist-credit"] = json!([{"name": credit}]);
         let mut rec = rec("Careless Whisper", "George Michael", 300_000, json!([r]));
         rec["first-release-date"] = json!(first);
-        choose("Careless Whisper", "George Michael", 300_000, &json!({"recordings": [rec]}))
+        pick("Careless Whisper", "George Michael", 300_000, &json!({"recordings": [rec]}))
     };
     // The artist's own album first, even out later.
     let mut game = rel("game", "Need for Speed", "2011-11-15", "Album", &[], "1");
     game["artist-credit"] = json!([{"name": "Various Artists"}]);
     let mut r = rec("Lonely Boy", "The Black Keys", 195_000, json!([game, rel("own", "El Camino", "2011-12-06", "Album", &[], "1")]));
     r["first-release-date"] = json!("2011-10-26");
-    assert_eq!("El Camino", choose("Lonely Boy", "The Black Keys", 195_000, &json!({"recordings": [r]})).unwrap().album);
+    assert_eq!("El Camino", pick("Lonely Boy", "The Black Keys", 195_000, &json!({"recordings": [r]})).unwrap().album);
     assert!(on("1984-07-24", "Junkie XL").is_none());
     assert!(on("2016-04-15", "Junkie XL").is_some());
     assert!(on("1984-07-24", "George Michael").is_some());
@@ -260,20 +269,109 @@ fn someone_elses_record_only_when_the_song_came_out_on_it() {
 #[test]
 fn another_version_of_the_song_is_not_a_match() {
     let answer = |rec_title: &str, album: &str| json!({"recordings": [rec(rec_title, "Dr. Dre", 162_000, json!([rel("a", album, "1999", "Album", &[], "11")]))]});
-    assert!(choose("The Next Episode", "Dr. Dre", 162_000, &answer("The Next Episode", "2001")).is_some());
-    assert!(choose("The Next Episode", "Dr. Dre", 162_000, &answer("The Next Episode", "2001 Instrumental")).is_none());
-    assert!(choose("The Next Episode", "Dr. Dre", 162_000, &answer("The Next Episode (instrumental)", "2001")).is_none());
-    assert!(choose("The Next Episode (Instrumental)", "Dr. Dre", 162_000, &answer("The Next Episode (instrumental)", "2001")).is_some());
+    assert!(pick("The Next Episode", "Dr. Dre", 162_000, &answer("The Next Episode", "2001")).is_some());
+    assert!(pick("The Next Episode", "Dr. Dre", 162_000, &answer("The Next Episode", "2001 Instrumental")).is_none());
+    assert!(pick("The Next Episode", "Dr. Dre", 162_000, &answer("The Next Episode (instrumental)", "2001")).is_none());
+    assert!(pick("The Next Episode (Instrumental)", "Dr. Dre", 162_000, &answer("The Next Episode (instrumental)", "2001")).is_some());
+}
+
+#[test]
+fn several_albums_a_shared_record_or_a_late_one_are_doubtful() {
+    let doubt = |first: &str, releases: Value| {
+        let mut r = rec("Halo", "Beyoncé", 261_000, releases);
+        r["first-release-date"] = json!(first);
+        pick("Halo", "Beyoncé", 261_000, &json!({"recordings": [r]})).unwrap().doubt
+    };
+    let a = || rel("a", "One", "2008-01-05", "Album", &[], "1");
+    let other = |title: &str| rel("b", title, "2008-06-01", "Album", &[], "2");
+    assert_eq!(None, doubt("2008", json!([a()])));
+    assert_eq!(None, doubt("2008", json!([a(), other("One (Deluxe)")])));
+    assert_eq!(Some("also on “Two” the same year".to_string()), doubt("2008", json!([a(), other("Two")])));
+    assert_eq!(None, doubt("2007", json!([a()])));
+    assert_eq!(Some("the song first came out in 2001".to_string()), doubt("2001", json!([a()])));
+    let mut split = a();
+    split["artist-credit"] = json!([{"name": "Beyoncé"}, {"name": "Someone"}]);
+    assert_eq!(Some("a record by Beyoncé, Someone".to_string()), doubt("2008", json!([split])));
+}
+
+/// `cases.json`: MusicBrainz's real answers for songs that once got a wrong record (shortened),
+/// then one made-up answer per rule. The Android tests run the same file (`AlbumMatchTest.kt`),
+/// so the two apps cannot drift apart.
+fn cases() -> Vec<(Song, Value, Value, Value)> {
+    let cases: Vec<Value> = serde_json::from_str(include_str!("cases.json")).unwrap();
+    cases
+        .into_iter()
+        .map(|c| {
+            let s = song(c["title"].as_str().unwrap(), c["artist"].as_str().unwrap(), c["duration_ms"].as_i64().unwrap());
+            // The search by length, then every edition of what it found.
+            let mut near = c.clone();
+            near["recordings"].as_array_mut().unwrap().retain(|r| r["length"].as_i64().is_some_and(|l| (l - s.duration_ms).abs() <= MAX_LENGTH_GAP_MS));
+            let details = if c["alone"] == true { Value::Null } else { c.clone() };
+            (s, near, details, c["want"].clone())
+        })
+        .collect()
+}
+
+#[test]
+fn the_shared_cases() {
+    let all = cases();
+    for (s, near, details, want) in &all {
+        let got = choose(s, near, details);
+        let Some(album) = want["album"].as_str() else {
+            assert!(got.is_none(), "{}: {got:?}", s.title);
+            continue;
+        };
+        let f = got.unwrap_or_else(|| panic!("{} by {}: nothing", s.title, s.artist));
+        let is = json!({"album": want["album"], "year": f.year, "track": f.track_no, "doubt": f.doubt});
+        assert!(f.album.contains(album) && is == *want, "{}: {f:?}, wanted {want}", s.title);
+    }
+    assert!(all.len() > 35);
+}
+
+#[test]
+fn a_length_announced_a_little_wrong_gives_the_same_record() {
+    let never = || true; // Asking again would give an error.
+    for (s, near, details, _) in cases() {
+        for off in [-2_000, -700, 1_500] {
+            let announced = Song { duration_ms: s.duration_ms + off, ..s.clone() };
+            let a = Asked { more: detail_clause(&s, &near), answer: near.clone(), details: details.clone(), song: announced };
+            assert_eq!(Ok(choose(&s, &near, &details)), settle(a, &s, &never), "{}", s.title);
+        }
+    }
+    let (s, near, details, _) = cases().remove(0);
+    let far = Asked { more: None, answer: near, details, song: Song { duration_ms: s.duration_ms + 2_001, ..s.clone() } };
+    assert!(settle(far, &s, &never).is_err(), "too far off: MusicBrainz is asked again");
+}
+
+#[test]
+fn a_correction_after_a_download_is_known_to_the_sync_but_not_undone_with_the_last_fix() {
+    let dir = TempDir::new("fixmeta-auto");
+    let data = dir.join("data");
+    let files = library(&dir);
+    let mut b = Batch::start(&data).unwrap();
+    b.apply(&files[0], &Edit::from_found(Some("X"), None, None, None)).unwrap();
+    b.finish();
+    let mut b = Batch::start_auto(&data).unwrap();
+    b.apply(&files[1], &Edit::from_found(Some("Y"), None, None, None)).unwrap();
+    b.finish();
+    assert_eq!(2, history(&data).len());
+    assert_eq!(1, undo_last(&data).unwrap().0);
+    assert_eq!(("", "Y"), (read_info(&files[0]).unwrap().album.as_str(), read_info(&files[1]).unwrap().album.as_str()));
+    assert!(undo_last(&data).is_err());
 }
 
 /// Opt-in, READ-ONLY: what "Fix metadata" would propose for the library cached in the folder
 /// MEDIADROP_FIX_DATA (a copy of the app's data). Writes the table to MEDIADROP_FIX_OUT, no file
-/// of the library and no cover is touched.
+/// of the library and no cover is touched. MusicBrainz's answers are kept in its "answers" folder:
+/// a second run asks nothing again.
 #[test]
 #[ignore]
 fn live_fixmeta_library_dry_run() {
     let data = PathBuf::from(std::env::var("MEDIADROP_FIX_DATA").unwrap());
     let lib = crate::scanner::load_cache(&data.join("library.json")).unwrap();
+    let kept = data.join("answers");
+    std::fs::create_dir_all(&kept).unwrap();
+    *CACHE.lock().unwrap() = Some(kept);
     let mut tracks: Vec<_> = lib.tracks.values().collect();
     tracks.sort_by(|a, b| a.path.cmp(&b.path));
     let mut out = String::new();
@@ -283,7 +381,7 @@ fn live_fixmeta_library_dry_run() {
         let found = lookup_many(&songs, &|| false, &|n| refused.set(refused.get() + u32::from(n > 0)));
         for (i, t) in part.iter().enumerate() {
             let f = match &found {
-                Ok(f) => f[i].as_ref().map_or("-".to_string(), |f| format!("{}\t{:?}\t{:?}", f.album, f.year, f.track_no)),
+                Ok(f) => f[i].as_ref().map_or("-".to_string(), |f| format!("{}\t{}\t{}\t{}", f.album, f.year.unwrap_or(0), f.track_no.unwrap_or(0), f.doubt.as_deref().unwrap_or("sure"))),
                 Err(e) => format!("ERROR {e}"),
             };
             out += &format!("{}\t{}\t{}\t[{}]\t{f}\n", t.artist, t.title, t.duration_ms / 1000, t.album);

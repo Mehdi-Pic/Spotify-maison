@@ -39,6 +39,14 @@ se synchronisent en Wi-Fi.
 - Par nom (meilleur résultat YouTube Music avec sa pochette, et d'autres au choix) ou par lien
   (Spotify, YouTube, autres sites gérés par yt-dlp ; playlists et albums), avertissement
   « Already in … », choix du dossier de destination, annulation et nouvel essai.
+- **Album et pochette tout seuls** : pendant que le son se télécharge, l'album, l'année, le numéro
+  de piste et la pochette sont cherchés sur MusicBrainz, avec les règles de *Fix metadata*. Seule
+  une correspondance sûre est écrite, avant que le morceau entre dans la bibliothèque ; sinon il
+  garde l'album et l'image de la source. Le titre, l'artiste et le nom du fichier ne changent
+  jamais. Si la réponse tarde (plus de 4 s après l'audio), le morceau est enregistré tel quel et
+  complété plus tard, même après un redémarrage. À désactiver dans *Settings* → *Downloads* →
+  « Find the album and cover of downloaded songs ». Un morceau reçu du téléphone sans album est
+  cherché de la même façon, et la synchro suivante le donne au téléphone.
 - yt-dlp et ffmpeg ne sont **pas fournis** et l'app ne les télécharge jamais : ils doivent être
   dans le PATH, ou leur chemin indiqué dans Settings → Downloads. S'ils manquent, l'app le dit
   clairement. ffmpeg sert aussi à lire les `.opus` / `.wma`.
@@ -120,8 +128,31 @@ Organisation du code :
      retiré ou une playlist supprimée d'un côté l'est aussi de l'autre, et une playlist modifiée
      des deux côtés garde en entier la version modifiée en dernier (`core/src/lww.rs`, mêmes cas
      de test que le téléphone : `lww_vectors.txt`). Les likes et playlists d'avant ces dates
-     restent tant qu'on ne les retire pas. Il faut la même version de l'app sur le téléphone.
-4. *Start sync*, puis un résumé (envoyés, reçus, mis à la corbeille, échecs).
+     restent tant qu'on ne les retire pas. Il faut la même version de l'app sur le téléphone ;
+   - albums et pochettes corrigés sur le PC avec *Fix metadata* → mis à jour sur le téléphone
+     (« Update album and cover on the phone: N songs », voir plus bas).
+4. *Start sync*, puis un résumé (envoyés, reçus, mis à la corbeille, albums mis à jour, échecs).
+
+### Albums et pochettes corrigés sur le PC
+
+La vérification se fait une seule fois, sur le PC (*Fix metadata*). À la synchro suivante, les
+morceaux corrigés présents des deux côtés reçoivent sur le téléphone le même album, la même année,
+le même numéro de piste et la même pochette ; *Undo last fix* sur le PC les remet aussi comme avant
+sur le téléphone. Un morceau téléchargé sur le téléphone suit le même chemin : il arrive sur le PC,
+s'y corrige, et la correction revient à la synchro d'après. Une synchro lancée depuis le téléphone
+le fait aussi, sans aperçu, et le dit dans son résumé.
+
+- Seules les étiquettes et la pochette sont envoyées (`GET /tags`, `POST /tags`, même
+  authentification que le reste), jamais le son. Le PC sait ce qui est corrigé grâce au dossier
+  `fix-undo` ; le téléphone dit quelle correction chaque morceau a déjà.
+- Le titre, l'artiste, le nom du fichier, la date et le son ne changent pas : le téléphone écrit
+  une copie, compare le son octet pour octet et l'identité du morceau, garde l'original jusqu'à
+  la fin, et garde les anciennes étiquettes pour l'annulation (`sync/TagFixer.kt`, `TagWriter.kt`).
+- Android demande un accord pour modifier un morceau que l'app n'a pas enregistré elle-même (copié
+  par câble) : une seule question pour tous. En attendant, ou si le morceau est dans le lecteur,
+  la correction **attend** sur le téléphone, sans bloquer la synchro.
+- Limites : MP3 seulement sur le téléphone, et pas sous Android 10. Avec une app de téléphone plus
+  ancienne, tout le reste se synchronise et le PC dit de la mettre à jour.
 
 ### Lancer la synchro depuis le téléphone
 
@@ -169,8 +200,7 @@ code.
 5. *Start sync*. Le morceau arrive sur le téléphone dans le même dossier (donc la même
    playlist) ; le téléphone relit sa bibliothèque à la fin et le morceau s'y trouve aussitôt.
 
-Limites : la fusion ne fait qu'ajouter (un like retiré ou une playlist supprimée d'un côté ne se
-répercute pas) ; une playlist modifiée des deux côtés garde la version du téléphone. Un transfert
+Limites : un transfert
 coupé ne laisse aucun fichier partiel ; il suffit de relancer. Le téléphone écoute sur le port
 TCP 47680 : le pare-feu du réseau doit laisser passer 47680 (TCP) et 47681 (UDP).
 
@@ -233,11 +263,14 @@ cargo run --release --manifest-path pc/Cargo.toml -p mediadrop-music -- --selfte
 
 - Un scénario précis : `-- --selftest playback`. Liste : `tour`, `playback`, `likes-menu`,
   `queue-edit`, `playlists`, `search`, `media-keys`, `home-history`, `sleep`, `stats`, `lyrics`,
-  `normalize`, `download`, `backup`, `sync`, `sync-send`, `sync-from-phone`, `empty`, `persist-1`.
+  `normalize`, `download`, `download-album`, `backup`, `sync`, `sync-tags`, `sync-send`, `sync-from-phone`,
+  `sync-late-album`, `empty`, `persist-1`.
   - `tour` passe par chaque écran, puis refait les principaux en 1000 × 640 et en 1920 × 1080.
   - `empty` : dossier de musique absent puis vide, playlists vides, recherche sans résultat,
     file vide, paroles sans morceau.
   - `persist-1` relance l'app (`persist-2`) sur les mêmes données pour vérifier la reprise.
+  - `download-album` (faux yt-dlp, faux MusicBrainz) : album et pochette écrits avant l'entrée dans
+    la bibliothèque, ou plus tard si MusicBrainz est surchargé ; rien si c'est douteux ou désactivé.
 - Scénarios « live » (hors `all`, à lancer par leur nom) :
   - `download-live` (Internet) : recherche « Roxanne The Police » sur YouTube Music et choisit
     un autre résultat, sans rien télécharger.
@@ -245,6 +278,8 @@ cargo run --release --manifest-path pc/Cargo.toml -p mediadrop-music -- --selfte
     *Download music* une courte vidéo sous licence Creative Commons (*Caminandes 3*) dans un
     dossier de musique temporaire, puis vérifie le fichier, ses tags, sa pochette carrée, sa
     présence dans la bibliothèque et sa lecture.
+  - `download-album-live` (Internet) : le même avec un morceau Creative Commons connu de
+    MusicBrainz ; vérifie que l'album, l'année et la pochette sont écrits dans le fichier.
   - `media-panel-live` : allume les contrôles multimédia de Windows et passe par le vrai
     gestionnaire de sessions de Windows (`GlobalSystemMediaTransportControlsSessionManager`,
     celui des touches multimédia et du panneau du volume) : la session de l'app montre le bon
@@ -265,7 +300,12 @@ cargo run --release --manifest-path pc/Cargo.toml -p mediadrop-music -- --selfte
   bouton mène à l'aperçu (*Send to the phone*), puis les deux arrivent au même endroit chez le
   faux téléphone, octet pour octet, et l'encadré disparaît. `sync-from-phone` : une synchro avec le
   code appaire le faux téléphone, puis son *Sync with PC now* lance une synchro que l'app fait
-  seule depuis l'accueil ; après *Forget*, ses demandes ne déclenchent plus rien.
+  seule depuis l'accueil ; après *Forget*, ses demandes ne déclenchent plus rien. `sync-late-album` :
+  un morceau arrive du téléphone sans album, le PC le trouve seul (faux MusicBrainz), la synchro
+  suivante le donne au téléphone et la troisième n'a plus rien à faire. `sync-tags` :
+  dix morceaux d'essai corrigés sur le PC, un téléphone trop ancien, l'aperçu, deux morceaux qui
+  attendent sur le téléphone, puis deux annulations (la seconde par une synchro du téléphone) qui
+  rendent les fichiers d'origine octet pour octet.
 - Chaque scénario tourne dans son propre processus, sur une copie jetable des données
   (`%TEMP%\mediadrop-selftest-<scénario>`, supprimée à la fin). Le dossier de musique est
   seulement lu (`download` et `sync` écrivent dans leur propre copie) ; `%APPDATA%\MediaDrop

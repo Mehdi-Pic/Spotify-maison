@@ -9,11 +9,13 @@ fun normalize(s: String): String =
         .replace(Regex("""[^\p{L}\p{N}]+"""), " ").trim()
 
 /** Title without "(Radio Edit)", "[Remastered]", "feat. X" or "- 2011 Remaster". */
-fun baseTitle(title: String): String = normalize(
+fun baseTitle(title: String): String = normalize(bareTitle(title))
+
+/** The same, as written: "Can't Stop (Radio Edit)" -> "Can't Stop". */
+fun bareTitle(title: String): String =
     title.replace(Regex("""[(\[].*?[)\]]"""), " ")
         .replace(Regex("""(?i)\s(feat|ft|featuring)\.?\s.*$"""), " ")
-        .replace(Regex("""(?i)\s-\s.*(remaster|version|edit|mix|live).*$"""), " ")
-)
+        .replace(Regex("""(?i)\s-\s.*(remaster|version|edit|mix|live).*$"""), " ").trim()
 
 /** "Fyex, Hyper Hamster & PET3RPUNX" -> each artist, normalized. */
 fun artistWords(artist: String): Set<String> =

@@ -8,6 +8,7 @@ import android.util.Log
 import com.mediadrop.music.MusicApp
 import com.mediadrop.music.data.Backup
 import com.mediadrop.music.data.TrackDeleter
+import com.mediadrop.music.widget.MusicWidget
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -38,7 +39,8 @@ import kotlin.random.Random
  * Wi-Fi sync with the PC app (MediaDrop Music for Windows): while the sync screen is open, the
  * phone answers on port 47680. The PC lists the phone's songs, sends the ones the phone lacks,
  * fetches the ones downloaded on the phone, and learns which songs were deleted in the app. It
- * also reads and merges likes, playlists and stats (/state, the backup format). Every request
+ * also reads and merges likes, playlists and stats (/state, the backup format), and updates the
+ * albums and covers fixed on the PC (/tags, TagFixer). Every request
  * carries the 6-digit code shown on the screen. The PC finds the phone with a UDP broadcast on 47681.
  * Once paired (SyncAuth), "Sync with PC now" lets the phone start the sync: the PC proves the
  * pairing instead of the code.
@@ -315,6 +317,25 @@ class SyncServer(private val app: MusicApp) {
                 log("Merged the PC's likes, playlists and stats")
                 json(out, JSONObject().put("ok", true).put("liked", r.liked).put("playlists", r.playlists))
             }
+            // Albums and covers fixed on the PC: which songs have which fix, then the tags of one
+            // song (a line of JSON, then the cover), never its sound.
+            "GET /tags" -> json(out, app.tagFixer.list())
+            "POST /tags" -> {
+                val rel = req.query["path"].orEmpty()
+                val f = resolve(rel)
+                val body = readBody(req, TagFixer.MAX_BODY)
+                if (f == null || !f.isFile) error(out, 404, "no such file")
+                else if (body.size.toLong() != req.length) error(out, 400, "tags cut short")
+                else try {
+                    val r = app.tagFixer.receive(rel, body)
+                    if (r == TagFixer.Result.WRITTEN) log("New album and cover: $rel")
+                    json(out, JSONObject().put("ok", true).put("result", r.name.lowercase()))
+                } catch (e: Exception) {
+                    if (e is kotlinx.coroutines.CancellationException) throw e
+                    log("Album and cover not changed for $rel: ${e.message}")
+                    error(out, 409, e.message ?: "tags not written")
+                }
+            }
             // Pairing (again) needs the code on the screen: the token alone cannot change it.
             "POST /pair" -> {
                 if (!byCode) return error(out, 403, "pairing needs the code")
@@ -333,8 +354,13 @@ class SyncServer(private val app: MusicApp) {
                 json(out, JSONObject().put("ok", true))
                 if (!summary.isNullOrBlank()) log(summary)
                 log("Sync finished. Updating the library…")
-                app.repository.rescan(app.prefs.root.value)
+                if (app.tagFixer.applyWaiting() == 0) {
+                    app.repository.rescan(app.prefs.root.value)
+                    MusicWidget.refresh(app)
+                }
                 log("Library up to date")
+                // Someone typed the code: ask now. A sync the phone started leaves the button.
+                if (byCode && app.tagFixer.pending.value.toAllow > 0) app.tagFixer.ask()
             }
             else -> error(out, 404, "unknown request")
         }

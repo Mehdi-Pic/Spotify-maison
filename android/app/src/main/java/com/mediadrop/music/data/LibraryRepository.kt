@@ -109,6 +109,7 @@ class LibraryRepository(context: Context, val covers: CoverStore) {
 
     private fun encode(lib: Library) = JSONObject().apply {
         put("root", lib.root)
+        put("v", CACHE_VERSION)
         put("tracks", JSONArray().apply {
             lib.tracks.values.forEach { t ->
                 put(JSONObject().apply {
@@ -130,12 +131,14 @@ class LibraryRepository(context: Context, val covers: CoverStore) {
     private fun decode(o: JSONObject): Library {
         val tracks = HashMap<String, Track>()
         val ta = o.getJSONArray("tracks")
+        // Read by an older version: shown as it is, and read again at the next scan.
+        val old = o.optInt("v") < CACHE_VERSION
         for (i in 0 until ta.length()) {
             val t = ta.getJSONObject(i)
             val track = Track(
                 path = t.getString("p"), title = t.getString("t"), artist = t.getString("a"),
                 album = t.optString("al"), durationMs = t.getLong("d"),
-                coverKey = t.optString("c").ifEmpty { null }, size = t.getLong("s"),
+                coverKey = t.optString("c").ifEmpty { null }, size = if (old) -1 else t.getLong("s"),
                 modified = t.getLong("m"),
             )
             tracks[track.path] = track
@@ -151,5 +154,7 @@ class LibraryRepository(context: Context, val covers: CoverStore) {
 
     companion object {
         private const val TAG = "LibraryRepository"
+        /** 2: accented tags no longer guessed by Android (see LibraryScanner). */
+        private const val CACHE_VERSION = 2
     }
 }

@@ -8,13 +8,23 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.util.Log
 import android.view.KeyEvent
 import android.widget.RemoteViews
 import androidx.media3.session.MediaButtonReceiver
+import androidx.media3.session.MediaController
+import androidx.media3.session.SessionToken
 import com.mediadrop.music.MainActivity
 import com.mediadrop.music.MusicApp
 import com.mediadrop.music.R
 import com.mediadrop.music.data.Track
+import com.mediadrop.music.playback.PlaybackService
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.guava.await
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 /** Home screen widget: cover, title, artist, previous / play-pause / next. */
 class MusicWidget : AppWidgetProvider() {
@@ -24,8 +34,46 @@ class MusicWidget : AppWidgetProvider() {
         render(context, manager, ids, last ?: lastTrackFromPrefs(context), playing = false)
     }
 
+    override fun onReceive(context: Context, intent: Intent) {
+        when (intent.action) {
+            ACTION_NEXT -> skip(context, next = true)
+            ACTION_PREVIOUS -> skip(context, next = false)
+            else -> super.onReceive(context, intent)
+        }
+    }
+
+    /**
+     * Next / previous, through a short-lived controller: Media3's button receiver drops every
+     * key but play. When the player is not running it brings the last queue back first, paused.
+     */
+    private fun skip(context: Context, next: Boolean) {
+        val app = context.applicationContext
+        val done = goAsync()
+        CoroutineScope(Dispatchers.Main).launch {
+            try {
+                withTimeoutOrNull(8_000) {
+                    val token = SessionToken(app, ComponentName(app, PlaybackService::class.java))
+                    val c = MediaController.Builder(app, token).buildAsync().await()
+                    try {
+                        withTimeoutOrNull(4_000) { while (c.mediaItemCount == 0) delay(50) }
+                        if (next) c.seekToNext() else c.seekToPrevious()
+                        delay(500) // the player saves its place and draws the widget before it may stop
+                    } finally {
+                        c.release()
+                    }
+                }
+            } catch (e: Exception) {
+                Log.w("MusicWidget", "Could not skip", e)
+            } finally {
+                done.finish()
+            }
+        }
+    }
+
     companion object {
         private const val PREFS = "widget"
+        private const val ACTION_NEXT = "com.mediadrop.music.widget.NEXT"
+        private const val ACTION_PREVIOUS = "com.mediadrop.music.widget.PREVIOUS"
 
         /** Shows [track] (or the last song shown when null) and the play/pause state. */
         fun update(context: Context, track: Track?, playing: Boolean) {
@@ -34,6 +82,13 @@ class MusicWidget : AppWidgetProvider() {
             if (track != null) remember(context, track)
             if (ids.isEmpty()) return
             render(context, manager, ids, track ?: lastTrackFromPrefs(context), playing)
+        }
+
+        /** The library changed (a new cover): the same song again, as it is now. */
+        fun refresh(context: Context) {
+            val app = context.applicationContext as MusicApp
+            val track = lastPath(context)?.let { app.repository.library.value.tracks[it] } ?: return
+            update(context, track, app.playing)
         }
 
         private fun remember(context: Context, t: Track) {
@@ -71,14 +126,21 @@ class MusicWidget : AppWidgetProvider() {
                 PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
             )
             views.setOnClickPendingIntent(R.id.widget_root, open)
-            views.setOnClickPendingIntent(R.id.widget_prev, mediaKey(context, KeyEvent.KEYCODE_MEDIA_PREVIOUS))
-            views.setOnClickPendingIntent(R.id.widget_play, mediaKey(context, KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE))
-            views.setOnClickPendingIntent(R.id.widget_next, mediaKey(context, KeyEvent.KEYCODE_MEDIA_NEXT))
+            views.setOnClickPendingIntent(R.id.widget_prev, skipIntent(context, ACTION_PREVIOUS))
+            views.setOnClickPendingIntent(R.id.widget_play, playPause(context))
+            views.setOnClickPendingIntent(R.id.widget_next, skipIntent(context, ACTION_NEXT))
             manager.updateAppWidget(ids, views)
         }
 
-        /** A media button press, as from a headset: starts the player (and the last queue) if needed. */
-        private fun mediaKey(context: Context, code: Int): PendingIntent {
+        private fun skipIntent(context: Context, action: String): PendingIntent =
+            PendingIntent.getBroadcast(
+                context, 0, Intent(context, MusicWidget::class.java).setAction(action),
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+            )
+
+        /** The play/pause button, as from a headset: starts the player (and the last queue) if needed. */
+        private fun playPause(context: Context): PendingIntent {
+            val code = KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE
             val intent = Intent(Intent.ACTION_MEDIA_BUTTON)
                 .setComponent(ComponentName(context, MediaButtonReceiver::class.java))
                 .putExtra(Intent.EXTRA_KEY_EVENT, KeyEvent(KeyEvent.ACTION_DOWN, code))

@@ -10,6 +10,7 @@ mod covers;
 mod downloads;
 mod fixmeta;
 mod icons;
+mod late_albums;
 mod loudness;
 mod lyrics;
 mod media;

@@ -366,6 +366,229 @@ pub(super) fn sync_send(app: &App) -> Result<Vec<Step>, String> {
 /// The driver's `prepare_sync` folders. A sync with the code pairs the PC and the fake phone; then
 /// the phone's "Sync with PC now" starts a sync the app runs by itself (no preview, nobody at the
 /// PC), from the Home page; after "Forget" on the PC, the phone's requests start nothing.
+/// Albums and covers fixed here ("Fix metadata"), on the phone too.
+pub(super) fn sync_tags(app: &App) -> Result<Vec<Step>, String> {
+    use mediadrop_core::fixmeta::{self, Batch, Edit};
+    let music = PathBuf::from(&app.prefs.root);
+    let home = app.dir.join("phone");
+    ensure(music.starts_with(&app.dir) && home.join("Music").is_dir(), || "run through the driver: it prepares the folders".into())?;
+    fn song(i: usize) -> String {
+        format!("Rock/Test Artist - Test Song {i:02}.mp3")
+    }
+    fn album(root: &Path, i: usize) -> String {
+        fixmeta::read_info(&root.join(song(i))).map(|f| f.album).unwrap_or_else(|e| e)
+    }
+    let on_phone = home.join("Music");
+    let before: Vec<Vec<u8>> = (1..=10).map(|i| std::fs::read(on_phone.join(song(i))).unwrap()).collect();
+
+    let mut v = vec![];
+    let h = home.clone();
+    v.push(setup("the fake phone runs; song 9 is not the app's own there, song 10 is playing there", move |_| {
+        let phone = FakePhone::start(&h, CODE, 0).expect("fake phone");
+        *crate::phone_sync::DISCOVERY_OVERRIDE.lock().unwrap() = Some(vec![phone.discovery]);
+        {
+            let mut d = phone.data.lock().unwrap();
+            d.no_tags = true;
+            d.not_ours = vec![song(9)];
+            d.playing = Some(song(10));
+        }
+        *PHONE.lock().unwrap() = Some(phone);
+    }));
+    let m = music.clone();
+    v.push(setup("two fixes here: songs 2 to 10, then song 1", move |a| {
+        for (songs, name) in [(2..=10, "The Second Album"), (1..=1, "The First Album")] {
+            let mut cover = Vec::new();
+            image::DynamicImage::ImageRgb8(image::RgbImage::from_fn(64, 64, |x, y| image::Rgb([90 + x as u8, 40, 120 + y as u8])))
+                .write_to(&mut std::io::Cursor::new(&mut cover), image::ImageFormat::Jpeg)
+                .unwrap();
+            let mut b = Batch::start(&a.dir).unwrap();
+            for i in songs {
+                b.apply(&m.join(song(i)), &Edit::from_found(Some(name), Some(1990), Some(i as u32), Some(&cover))).unwrap();
+            }
+            b.finish();
+        }
+        a.rescan();
+    }));
+    let connect = |v: &mut Vec<Step>| {
+        v.push(wait_for("the phone found", 10, |a| a.phone.phones.len() == 1));
+        v.push(Step::Click(t("Code")));
+        v.push(Step::Key(Key::A, Modifiers::CTRL));
+        v.push(Step::Type(CODE.into()));
+        v.push(wait_for("the preview", 10, |a| a.phone.plan().is_some()));
+    };
+    v.push(Step::Click(t("Sync with phone")));
+    connect(&mut v);
+    v.push(check("an old phone app: nothing planned, and said", |a| {
+        let p = a.phone.plan().unwrap();
+        ensure(p.tags.updates.is_empty() && p.tags.old_app == 10, || format!("{:?}", p.tags))
+    }));
+    v.push(Step::Sees(t("Phone app too old for albums")));
+    v.push(Step::Wait(secs(1)));
+    v.push(shot("old-phone-app"));
+    v.push(Step::Click(t("Cancel")));
+
+    v.push(setup("the phone app is updated", |_| with_phone(|p| p.data.lock().unwrap().no_tags = false)));
+    connect(&mut v);
+    v.push(Step::Sees(t("Group: Update album and cover on the phone: 10 songs")));
+    v.push(Step::Wait(secs(1)));
+    v.push(shot("preview"));
+    v.push(Step::Resize(860.0, 600.0));
+    v.push(Step::Wait(secs(1)));
+    v.push(shot("preview-small"));
+    v.push(Step::Resize(1400.0, 860.0));
+    v.push(Step::Wait(secs(1)));
+    v.push(Step::Click(t("Show all 10")));
+    v.push(Step::Sees(t("Show fewer")));
+    let (p, b) = (on_phone.clone(), before.clone());
+    v.push(check("nothing has happened yet", move |_| ensure((1..=10).all(|i| std::fs::read(p.join(song(i))).unwrap() == b[i - 1]), || "a file changed".into())));
+    v.push(Step::Click(t("Start sync")));
+    v.push(wait_for("the sync finished", 30, |a| finished(a).is_some()));
+    let p = on_phone.clone();
+    v.push(check("eight updated, no song sent, two waiting", move |a| {
+        let r = finished(a).unwrap();
+        ensure(r.error.is_none() && r.sent.is_empty() && r.tagged.len() == 8 && r.tags_waiting == 2 && r.tags_failed.is_empty(), || format!("{r:?}"))?;
+        ensure(album(&p, 1) == "The First Album" && (2..=8).all(|i| album(&p, i) == "The Second Album"), || "albums not on the phone".into())?;
+        ensure(album(&p, 9).is_empty() && album(&p, 10).is_empty(), || "a song that must wait changed".into())
+    }));
+    v.push(Step::Sees(t("Result: New album and cover waiting on the phone: 2 songs")));
+    v.push(Step::Wait(secs(1)));
+    v.push(shot("finished"));
+
+    v.push(setup("on the phone: allowed, and the song ends; here: the last fix is undone", |a| {
+        with_phone(|p| assert_eq!(2, p.data.lock().unwrap().apply_waiting()));
+        let dir = a.dir.clone();
+        a.fix.undo(dir);
+    }));
+    v.push(wait_for("undone here", 10, |a| !a.fix.undoing));
+    v.push(Step::Click(t("Sync again")));
+    v.push(wait_for("the preview", 10, |a| a.phone.plan().is_some()));
+    v.push(check("only the undone song is planned", |a| {
+        let p = a.phone.plan().unwrap();
+        ensure(p.tags.updates.len() == 1 && p.tags.updates[0].undo && p.tags.waiting == 0, || format!("{:?}", p.tags))
+    }));
+    v.push(Step::Wait(secs(1)));
+    v.push(shot("preview-undo"));
+    v.push(Step::Click(t("Start sync")));
+    v.push(wait_for("the sync finished", 30, |a| finished(a).is_some() && a.prefs.pairing.is_some()));
+    let (p, b) = (on_phone.clone(), before.clone());
+    v.push(check("the phone has song 1's old file back, byte for byte", move |_| {
+        ensure(std::fs::read(p.join(song(1))).unwrap() == b[0], || "not the old file".into())?;
+        ensure(album(&p, 9) == "The Second Album" && album(&p, 10) == "The Second Album", || "the waiting songs did not follow".into())
+    }));
+
+    // The same without anybody at the PC.
+    v.push(setup("the other fix is undone; Home", |a| {
+        let dir = a.dir.clone();
+        a.fix.undo(dir);
+        a.open(Route::Home);
+    }));
+    v.push(wait_for("undone here", 10, |a| !a.fix.undoing));
+    v.push(setup("the phone's “Sync with PC now”", |_| {
+        crate::phone_sync::POLLING.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(with_phone(|p| p.request_sync()));
+    }));
+    v.push(wait_for("the PC syncs by itself", 15, |a| a.phone.unattended && finished(a).is_some()));
+    let (p, b) = (on_phone.clone(), before.clone());
+    v.push(check("eight put back by themselves, song 9 once allowed again; the summary says it", move |_| {
+        let differ = || (1..=10).filter(|i| std::fs::read(p.join(song(*i))).unwrap() != b[i - 1]).collect::<Vec<_>>();
+        ensure(differ() == vec![9], || format!("songs {:?} differ", differ()))?;
+        let log = with_phone(|p| p.data.lock().unwrap().log.clone());
+        ensure(log.iter().any(|l| l.contains("updated on the phone for 8 songs; 1 song waiting on the phone")), || format!("{log:?}"))?;
+        with_phone(|p| p.data.lock().unwrap().apply_waiting());
+        ensure(differ().is_empty(), || format!("songs {:?} differ", differ()))
+    }));
+    v.push(setup("the Sync page", |a| {
+        crate::phone_sync::POLLING.store(false, std::sync::atomic::Ordering::Relaxed);
+        a.open(Route::Sync);
+    }));
+    v.push(Step::Wait(secs(1)));
+    v.push(shot("from-the-phone"));
+    Ok(v)
+}
+
+/// A song the phone saved, and sent, before its album was found.
+pub(super) fn sync_late_album(app: &App) -> Result<Vec<Step>, String> {
+    use super::fixmeta::{answer, jpeg};
+    use mediadrop_core::fixmeta;
+    let music = PathBuf::from(&app.prefs.root);
+    let home = app.dir.join("phone");
+    ensure(music.starts_with(&app.dir) && home.join("Music").is_dir() && app.prefs.album_lookup, || "run through the driver".into())?;
+    const SONG: &str = "Phone downloads/Selftest Artist - Fake Song.mp3";
+    const NAMED: &str = "Phone downloads/Selftest Artist - Other Song.mp3";
+    static MB: std::sync::Mutex<Option<crate::selftest::fake_mb::FakeMb>> = std::sync::Mutex::new(None);
+    let searches = || MB.lock().unwrap().as_ref().map_or(0, |m| m.searches().len());
+    let cover = jpeg(30, 120, 200);
+    let mut v = vec![];
+    let (h, c) = (home.clone(), cover.clone());
+    v.push(setup("two songs downloaded on the phone, one saved before its album was found; a stand-in MusicBrainz", move |_| {
+        let dir = h.join("Music").join("Phone downloads");
+        std::fs::create_dir_all(&dir).unwrap();
+        let any = std::fs::read(h.join("Music").join("Rock").join("Test Artist - Test Song 01.mp3")).unwrap();
+        let retag = |title: &str, album: &str| mediadrop_core::download::id3::retag(&any, title, "Selftest Artist", album, None);
+        std::fs::write(h.join("Music").join(SONG), retag("Fake Song", "")).unwrap();
+        std::fs::write(h.join("Music").join(NAMED), retag("Other Song", "Its Own Album")).unwrap();
+        let ms = mediadrop_core::scanner::length_ms(&h.join("Music").join(SONG)).unwrap();
+        let a = answer("Fake Song", "Selftest Artist", ms, "fake", "The Fake Album", "1999-05-01", "4");
+        let mb = crate::selftest::fake_mb::FakeMb::start_busy(1, vec![("fake".into(), a)], vec![("fake".into(), c.clone())]);
+        *fixmeta::MB_BASE.lock().unwrap() = Some(mb.base.clone());
+        *fixmeta::CAA_BASE.lock().unwrap() = Some(mb.base.clone());
+        *MB.lock().unwrap() = Some(mb);
+        let phone = FakePhone::start(&h, CODE, 0).expect("fake phone");
+        *crate::phone_sync::DISCOVERY_OVERRIDE.lock().unwrap() = Some(vec![phone.discovery]);
+        *PHONE.lock().unwrap() = Some(phone);
+    }));
+    let connect = |v: &mut Vec<Step>| {
+        v.push(wait_for("the phone found", 10, |a| a.phone.phones.len() == 1));
+        v.push(Step::Click(t("Code")));
+        v.push(Step::Key(Key::A, Modifiers::CTRL));
+        v.push(Step::Type(CODE.into()));
+        v.push(wait_for("the preview", 10, |a| a.phone.plan().is_some()));
+    };
+    v.push(Step::Click(t("Sync with phone")));
+    connect(&mut v);
+    v.push(Step::Click(t("Start sync")));
+    v.push(wait_for("the sync finished, both songs here", 30, |a| finished(a).is_some_and(|r| r.error.is_none() && r.fetched.len() == 2)));
+    v.push(wait_for("this PC finds the album by itself", 40, |a| a.lib.tracks.values().any(|t| t.title == "Fake Song" && t.album == "The Fake Album")));
+    let (m, c) = (music.clone(), cover.clone());
+    v.push(check("album, year, track and cover; the song that had an album was not looked up", move |a| {
+        let i = fixmeta::read_info(&m.join(SONG))?;
+        ensure((i.year, i.track_no) == (Some(1999), Some(4)) && i.cover.as_ref() == Some(&c), || format!("{:?} {:?}", i.year, i.track_no))?;
+        ensure(fixmeta::read_info(&m.join(NAMED))?.album == "Its Own Album", || "another album replaced".into())?;
+        ensure(fixmeta::history(&a.dir).len() == 1 && fixmeta::last_fix_size(&a.dir) == 0, || format!("{:?}", fixmeta::history(&a.dir)))
+    }));
+    v.push(Step::Click(t("Done")));
+    connect(&mut v);
+    v.push(check("the next sync only gives the phone that album", |a| {
+        let p = a.phone.plan().unwrap();
+        ensure(p.tags.updates.len() == 1 && p.fetch.is_empty() && p.send.is_empty() && p.trash.is_empty(), || format!("{:?}", p.tags.updates.len()))
+    }));
+    v.push(Step::Wait(secs(1)));
+    v.push(shot("album-for-the-phone"));
+    let n = std::rc::Rc::new(std::cell::Cell::new(0));
+    let n2 = n.clone();
+    v.push(setup("(questions asked so far)", move |_| n2.set(searches())));
+    v.push(Step::Click(t("Start sync")));
+    v.push(wait_for("the sync finished", 30, |a| finished(a).is_some_and(|r| r.error.is_none() && r.tagged.len() == 1)));
+    v.push(check("the phone has it", move |_| {
+        let i = fixmeta::read_info(&home.join("Music").join(SONG))?;
+        ensure(i.album == "The Fake Album" && i.cover.as_ref() == Some(&cover), || i.album.clone())
+    }));
+    v.push(Step::Click(t("Done")));
+    connect(&mut v);
+    v.push(Step::Wait(secs(3)));
+    v.push(check("nothing left to do, nothing asked again: it does not go round", move |a| {
+        let p = a.phone.plan().unwrap();
+        ensure(p.is_empty() && p.tags.updates.is_empty(), || "still something".into())?;
+        ensure(searches() == n.get(), || format!("{} searches, then {}", n.get(), searches()))
+    }));
+    v.push(setup("the stand-in stops", |_| {
+        *fixmeta::MB_BASE.lock().unwrap() = None;
+        *fixmeta::CAA_BASE.lock().unwrap() = None;
+        MB.lock().unwrap().take();
+    }));
+    Ok(v)
+}
+
 pub(super) fn sync_from_phone(app: &App) -> Result<Vec<Step>, String> {
     let music = PathBuf::from(&app.prefs.root);
     let home = app.dir.join("phone");

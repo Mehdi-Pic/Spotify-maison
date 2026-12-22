@@ -522,7 +522,13 @@ fn ask_only(message: &str, targets: &[SocketAddr], wait: Duration) -> Vec<(Strin
 fn check(client: &Client, root: &Path, data_dir: &Path) -> Result<Plan, SyncError> {
     let list: PhoneList = sync::parse_files(&client.files()?);
     sync::prune_pc_deleted(data_dir, &list);
-    Ok(sync::plan(&sync::local_files(root), &list, &sync::read_pc_deleted(data_dir)))
+    let local = sync::local_files(root);
+    let mut plan = sync::plan(&local, &list, &sync::read_pc_deleted(data_dir));
+    let fixed = sync::tags::revisions(data_dir, root);
+    if !fixed.is_empty() {
+        plan.tags = sync::tags::plan_tags(fixed, root, &local, &list, client.get_tags()?.as_ref());
+    }
+    Ok(plan)
 }
 
 struct Worker {

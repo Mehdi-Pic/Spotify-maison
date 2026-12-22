@@ -12,8 +12,9 @@ use image::imageops::FilterType;
 use regex::Regex;
 use serde_json::Value;
 
+use super::lookup::{self, Look, Lookup};
 use super::{file_name, id3, ytmusic, DownloadItem};
-use crate::net;
+use crate::{fixmeta, net};
 
 #[derive(Debug, Clone)]
 pub struct Tools {
@@ -49,12 +50,15 @@ static PERCENT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\[download\]\s+(
 
 /// Downloads `item` as `Artist - Title.mp3` into `folder` and returns the saved file. `work` is
 /// an empty scratch folder (removed afterwards); `progress` gets 0..1 and a stage label.
+/// `look`: the album being looked up; taken once it is written (or known to be nothing), left
+/// there when the song was saved without waiting for it any longer.
 pub fn download(
     tools: &Tools,
     item: &DownloadItem,
     folder: &Path,
     work: &Path,
     cancel: &AtomicBool,
+    look: &mut Option<Lookup>,
     progress: &mut dyn FnMut(f32, &str),
 ) -> Result<PathBuf, String> {
     progress(0.0, "Preparing…");
@@ -75,7 +79,7 @@ pub fn download(
         tries += 1;
         let _ = std::fs::remove_dir_all(work);
         std::fs::create_dir_all(work).map_err(|e| e.to_string())?;
-        let result = run(tools, &song, folder, work, cancel, progress);
+        let result = run(tools, &song, folder, work, cancel, look, progress);
         let _ = std::fs::remove_dir_all(work);
         match result {
             // YouTube now and then refuses one download link ("HTTP Error 403: Forbidden"); a
@@ -102,6 +106,7 @@ fn run(
     folder: &Path,
     work: &Path,
     cancel: &AtomicBool,
+    look: &mut Option<Lookup>,
     progress: &mut dyn FnMut(f32, &str),
 ) -> Result<PathBuf, String> {
     let mut c = command(&tools.ytdlp);
@@ -164,14 +169,43 @@ fn run(
         .map(|e| e.path())
         .find(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("mp3")))
         .ok_or("yt-dlp produced no MP3 (is ffmpeg installed?)")?;
+    if let Some(l) = look
+        && let Some(ms) = crate::scanner::length_ms(&mp3)
+    {
+        l.set_length(ms);
+    }
     progress(0.92, "Adding cover…");
     let cover = square_cover(&song.cover_url);
     let bytes = std::fs::read(&mp3).map_err(|e| e.to_string())?;
-    let tagged = id3::retag(&bytes, &song.title, &song.artist, &song.album, cover.as_deref());
+    let mut tagged = id3::retag(&bytes, &song.title, &song.artist, &song.album, cover.as_deref());
+    if let Some(l) = look
+        && let Some(answer) = l.wait(lookup::SHORT_WAIT, &|| cancel.load(Ordering::Relaxed))
+        && let Ok(m) = answer
+    {
+        let done = m.and_then(|m| Some((with_album(&tagged, &m, &work.join("album").join(file_name(song)))?, m)));
+        l.status.set(done.as_ref().map_or(Look::Nothing, |(_, m)| Look::Written(lookup::describe(&m.found))));
+        if let Some((b, _)) = done {
+            tagged = b;
+        }
+        *look = None;
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return Err("Cancelled".into());
+    }
     progress(0.97, "Saving…");
     let path = save(&tagged, folder, &file_name(song))?;
     progress(1.0, "Done");
     Ok(path)
+}
+
+/// `mp3` with the album, year, track number and cover of `m`: None when they are not sure for this
+/// file or could not be written (the song is then saved as it is). `tmp` has the final name: a
+/// song without an artist tag is known by it.
+fn with_album(mp3: &[u8], m: &lookup::Match, tmp: &Path) -> Option<Vec<u8>> {
+    std::fs::create_dir_all(tmp.parent()?).ok()?;
+    std::fs::write(tmp, mp3).ok()?;
+    fixmeta::write(tmp, &lookup::edit_for(tmp, m).ok()??).ok()?;
+    std::fs::read(tmp).ok()
 }
 
 /// Writes `bytes` into `folder` under `name`, or "name (2).mp3"… when taken.
@@ -274,7 +308,7 @@ fn real_ytdlp_downloads_a_tagged_mp3() {
     };
     let dir = std::env::temp_dir().join(format!("mediadrop-real-dl-{}", crate::storage::now_ms()));
     let mut stages = Vec::new();
-    let saved = download(&tools, &item, &dir, &dir.join("work"), &AtomicBool::new(false), &mut |p, s| stages.push((p, s.to_string()))).unwrap();
+    let saved = download(&tools, &item, &dir, &dir.join("work"), &AtomicBool::new(false), &mut None, &mut |p, s| stages.push((p, s.to_string()))).unwrap();
     assert!(saved.extension().unwrap() == "mp3" && std::fs::metadata(&saved).unwrap().len() > 10_000, "{saved:?}");
     assert!(!dir.join("work").exists());
     assert!(stages.iter().any(|(_, s)| s == "Done"));

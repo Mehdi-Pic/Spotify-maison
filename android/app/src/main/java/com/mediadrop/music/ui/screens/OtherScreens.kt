@@ -291,12 +291,15 @@ fun SettingsScreen(
     onShowHidden: (Boolean) -> Unit,
     normalize: Boolean,
     onNormalize: (Boolean) -> Unit,
+    albumLookup: Boolean,
+    onAlbumLookup: (Boolean) -> Unit,
     fewerRepeats: Boolean,
     onFewerRepeats: (Boolean) -> Unit,
     onExport: () -> Unit,
     onImport: () -> Unit,
     onStats: () -> Unit,
     onWifiSync: () -> Unit,
+    pendingTags: Int,
     pairedWith: String?,
     onSyncNow: () -> Unit,
     onForgetPc: () -> Unit,
@@ -402,8 +405,15 @@ fun SettingsScreen(
                 fewerRepeats, onFewerRepeats,
             )
         }
+        item {
+            SwitchRow(
+                "Find the album and cover of downloaded songs",
+                "Looked up on MusicBrainz while a song downloads, and written only when the match is sure. Title and artist never change.",
+                albumLookup, onAlbumLookup,
+            )
+        }
         item { SettingsLink(Icons.Rounded.BarChart, "Listening stats", "Your recap by year or period: top songs and artists, time listened", onStats) }
-        item { SettingsLink(Icons.Rounded.Wifi, "Sync with PC over Wi-Fi", "Send and receive songs without a cable", onWifiSync) }
+        item { SettingsLink(Icons.Rounded.Wifi, "Sync with PC over Wi-Fi", if (pendingTags > 0) "New album and cover waiting: $pendingTags ${if (pendingTags == 1) "song" else "songs"}" else "Send and receive songs without a cable", onWifiSync) }
         if (pairedWith != null) {
             item { SettingsLink(Icons.Rounded.Sync, "Sync with PC now", "Paired with $pairedWith: MediaDrop Music must be open on the PC", onSyncNow) }
             item {

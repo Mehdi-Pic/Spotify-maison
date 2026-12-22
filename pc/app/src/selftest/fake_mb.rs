@@ -10,7 +10,7 @@ use std::time::Instant;
 
 use serde_json::Value;
 
-/// Searches refused before the first answer.
+/// Searches refused before the first answer, usually.
 const BUSY: usize = 2;
 
 pub struct FakeMb {
@@ -24,6 +24,11 @@ impl FakeMb {
     /// `answers`: (word looked for in the query, lower case; MusicBrainz's JSON answer).
     /// `covers`: (release id, JPEG bytes).
     pub fn start(answers: Vec<(String, Value)>, covers: Vec<(String, Vec<u8>)>) -> FakeMb {
+        Self::start_busy(BUSY, answers, covers)
+    }
+
+    /// The first `busy` searches are refused.
+    pub fn start_busy(busy: usize, answers: Vec<(String, Value)>, covers: Vec<(String, Vec<u8>)>) -> FakeMb {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
         listener.set_nonblocking(true).unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -54,7 +59,7 @@ impl FakeMb {
                     let all: Vec<Value> = answers.iter().filter(|(w, _)| q.contains(w.as_str())).flat_map(|(_, v)| v["recordings"].as_array().cloned().unwrap_or_default()).collect();
                     // Overloaded at first, as the real one often is.
                     searches += 1;
-                    if searches <= BUSY {
+                    if searches <= busy {
                         ("503 Service Unavailable", "application/json", br#"{"error": "busy"}"#.to_vec())
                     } else {
                         ("200 OK", "application/json", serde_json::json!({"count": all.len(), "recordings": all}).to_string().into_bytes())

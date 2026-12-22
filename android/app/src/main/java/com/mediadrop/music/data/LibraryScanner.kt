@@ -10,6 +10,7 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
+import com.mediadrop.music.sync.TagWriter
 import java.io.File
 
 /** Walks the music folder and turns it into playlists with metadata. */
@@ -126,18 +127,16 @@ class LibraryScanner(
         val mmr = MediaMetadataRetriever()
         return try {
             mmr.setDataSource(e.path)
-            val (fallbackArtist, fallbackTitle) = parseFileName(File(e.path).nameWithoutExtension)
-            val title = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_TITLE).clean()
-            val artist = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ARTIST).clean()
-                ?: mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ALBUMARTIST).clean()
-            val album = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ALBUM).clean()
+            val (title, artist) = names(mmr, File(e.path))
+            val album = TagWriter.sureText(tagOf(File(e.path)), "TALB").clean()
+                ?: mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ALBUM).clean()
             val duration = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
                 ?.toLongOrNull() ?: 0L
             val cover = mmr.embeddedPicture?.let { covers.save(it) }
             Track(
                 path = e.path,
-                title = title ?: fallbackTitle,
-                artist = artist ?: fallbackArtist ?: "Unknown artist",
+                title = title,
+                artist = artist,
                 album = album ?: "",
                 durationMs = duration,
                 coverKey = cover,
@@ -197,6 +196,24 @@ class LibraryScanner(
             val idx = name.indexOf(" - ")
             return if (idx > 0) name.substring(0, idx).trim() to name.substring(idx + 3).trim()
             else null to name
+        }
+
+        /**
+         * The song's own tag, for the texts whose alphabet it states: [MediaMetadataRetriever]
+         * guesses it, sometimes wrongly ("Baďla" for "Baïla", "Tryinâ€™" for "Tryin’").
+         */
+        private fun tagOf(file: File): List<TagWriter.Frame> =
+            if (file.extension.lowercase() != "mp3") emptyList()
+            else runCatching { TagWriter.frames(TagWriter.readTag(file)) }.getOrDefault(emptyList())
+
+        /** (Title, artist) of [file] (open in [mmr]) from its tags, else from [fileName]. */
+        fun names(mmr: MediaMetadataRetriever, file: File, fileName: String = file.name): Pair<String, String> {
+            val tag = tagOf(file)
+            val (fallbackArtist, fallbackTitle) = parseFileName(File(fileName).nameWithoutExtension)
+            val title = TagWriter.sureText(tag, "TIT2").clean() ?: mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_TITLE).clean()
+            val artist = TagWriter.sureText(tag, "TPE1").clean() ?: mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ARTIST).clean()
+                ?: mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ALBUMARTIST).clean()
+            return (title ?: fallbackTitle) to (artist ?: fallbackArtist ?: "Unknown artist")
         }
 
         private fun String?.clean(): String? = this?.trim()?.takeIf { it.isNotEmpty() }

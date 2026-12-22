@@ -48,6 +48,7 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
@@ -336,6 +337,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             repo.rescan(root.value)
             // The process may have died while the system delete dialog was open.
             finishPendingDelete()
+            // New albums and covers that waited for a song to end, or a write cut by a crash.
+            music.tagFixer.applyWaiting()
         }
     }
 
@@ -363,6 +366,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun setShowHidden(show: Boolean) = prefs.setShowHidden(show)
 
     fun setNormalize(on: Boolean) = prefs.setNormalize(on)
+    val albumLookup = prefs.albumLookup
+    fun setAlbumLookup(on: Boolean) = prefs.setAlbumLookup(on)
     fun setFewerRepeats(on: Boolean) = prefs.setFewerRepeats(on)
 
     fun setSort(id: String, mode: SortMode) = prefs.setSort(id, mode.name)
@@ -528,6 +533,22 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun startSync() = music.syncServer.start()
 
     fun stopSync() = music.syncServer.stop()
+
+    /** Albums and covers fixed on the PC that wait here, and Android's question about them. */
+    val pendingTags = music.tagFixer.pending
+    val tagQuestion = music.tagFixer.question
+
+    fun allowTags() = viewModelScope.launch { music.tagFixer.ask() }
+
+    /** The user answered Android's question. A no leaves the songs waiting. */
+    fun onTagsAnswered(ok: Boolean) {
+        if (!ok) return
+        viewModelScope.launch {
+            // Goes on even if the screen closes meanwhile.
+            val n = music.scope.async { music.tagFixer.applyWaiting() }.await()
+            if (n > 0) say("New album and cover: $n ${if (n == 1) "song" else "songs"}")
+        }
+    }
 
     /** The PC this phone is paired with, if any. */
     val pairing = music.prefs.pairing
