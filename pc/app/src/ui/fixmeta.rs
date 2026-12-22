@@ -38,10 +38,10 @@ impl App {
                     let t = ui.label(format!("Looking up {} of {total}: {current}", done + 1));
                     probe::record(ui, "Looking up", t.rect);
                     progress(ui, *done as f32 / (*total).max(1) as f32);
-                    if let Some(s) = self.fix.busy {
-                        ui.label(RichText::new(format!("MusicBrainz asks to slow down: trying again in {s} s…")).color(theme::WARNING).small());
+                    if let Some(n) = self.fix.busy {
+                        ui.label(RichText::new(format!("MusicBrainz is overloaded: asking again (attempt {})…", n + 1)).color(theme::WARNING).small());
                     }
-                    ui.label(RichText::new("About one song a second (MusicBrainz's limit). You can stop at any time and review what was found.").color(theme::TEXT_FAINT).small());
+                    ui.label(RichText::new("A few songs at a time. When MusicBrainz is overloaded, this can take several minutes; you can stop at any time and review what was found.").color(theme::TEXT_FAINT).small());
                     if probe::button(ui, "Stop and review").clicked() {
                         self.fix.cancel();
                     }
@@ -61,7 +61,7 @@ impl App {
                 self.fix.rows.len(),
                 self.fix.unmatched,
                 self.fix.unchanged,
-                if self.fix.errors.is_empty() { String::new() } else { format!(" • {} not read", self.fix.errors.len()) }
+                if self.fix.errors.is_empty() { String::new() } else { format!(" • {} problem{}", self.fix.errors.len(), if self.fix.errors.len() == 1 { "" } else { "s" }) }
             );
             if !matches!(stage, Stage::Finished(_)) {
                 let c = ui.label(RichText::new(counts).color(theme::TEXT_DIM));

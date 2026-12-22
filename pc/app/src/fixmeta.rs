@@ -1,13 +1,13 @@
-//! "Fix metadata": each song is looked up in the background (one MusicBrainz request a second),
+//! "Fix metadata": each song is looked up in the background (a few songs per MusicBrainz request,
+//! asked again while it is overloaded),
 //! the user reviews old → new with a tick per song, and only the ticked songs are written. Title,
 //! artist and file names never change (see `mediadrop_core::fixmeta`).
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
-use std::time::Duration;
 
-use mediadrop_core::fixmeta::{self, Edit, Found, Info};
+use mediadrop_core::fixmeta::{self, Edit, Found, Info, Song};
 use mediadrop_core::model::Track;
 use mediadrop_core::text::normalize;
 
@@ -55,7 +55,9 @@ enum Msg {
     Unmatched,
     Unchanged,
     Error(String),
-    Busy(u64),
+    Busy(u32),
+    /// MusicBrainz could not be asked: this many songs were not looked up, and why.
+    GaveUp(usize, String),
     Looked,
     Wrote(usize, usize),
     Written(usize, Vec<String>),
@@ -71,8 +73,8 @@ pub struct Fix {
     pub unmatched: usize,
     pub unchanged: usize,
     pub errors: Vec<String>,
-    /// MusicBrainz asked to slow down: waiting this many seconds.
-    pub busy: Option<u64>,
+    /// MusicBrainz is overloaded: refusals so far for the current request.
+    pub busy: Option<u32>,
     /// Files written by the last fix (for "Undo last fix").
     pub undo_size: usize,
     pub undoing: bool,
@@ -89,31 +91,11 @@ fn thumb(bytes: &[u8]) -> Option<egui::ColorImage> {
     Some(egui::ColorImage::from_rgba_unmultiplied([sq.width() as usize, sq.height() as usize], sq.as_raw()))
 }
 
-fn look_one(t: &Track, cancel: &AtomicBool, tx: &mpsc::Sender<Msg>, ctx: &egui::Context) -> Msg {
+/// Compares what was found with what the file holds.
+fn compare(t: &Track, found: Found) -> Msg {
     let old = match fixmeta::read_info(Path::new(&t.path)) {
         Ok(i) => i,
         Err(e) => return Msg::Error(format!("{}: {e}", t.title)),
-    };
-    // MusicBrainz answers "busy" when asked too often: wait and ask again.
-    let mut wait = 5;
-    let found = loop {
-        match fixmeta::lookup(&t.title, &t.artist, t.duration_ms) {
-            Err(e) if e.contains("busy") && wait <= 80 => {
-                let _ = tx.send(Msg::Busy(wait));
-                ctx.request_repaint();
-                for _ in 0..wait * 10 {
-                    if cancel.load(Ordering::Relaxed) {
-                        return Msg::Unmatched;
-                    }
-                    std::thread::sleep(Duration::from_millis(100));
-                }
-                let _ = tx.send(Msg::Busy(0));
-                wait *= 2;
-            }
-            Err(e) => return Msg::Error(format!("{}: {e}", t.title)),
-            Ok(None) => return Msg::Unmatched,
-            Ok(Some(f)) => break f,
-        }
     };
     let new_cover = fixmeta::cover(&found);
     let album = !found.album.is_empty() && found.album != old.album;
@@ -184,17 +166,40 @@ impl Fix {
         self.errors.clear();
         let ctx = self.ctx.clone();
         std::thread::spawn(move || {
-            for (i, t) in tracks.iter().enumerate() {
+            for (n, part) in tracks.chunks(fixmeta::BATCH).enumerate() {
                 if cancel.load(Ordering::Relaxed) {
                     break;
                 }
-                let _ = tx.send(Msg::Progress(i, total, format!("{} — {}", t.artist, t.title)));
-                ctx.request_repaint();
-                let m = look_one(t, &cancel, &tx, &ctx);
-                if tx.send(m).is_err() {
-                    return;
+                let say = |i: usize, t: &Track| {
+                    let _ = tx.send(Msg::Progress(i, total, format!("{} — {}", t.artist, t.title)));
+                    ctx.request_repaint();
+                };
+                let first = n * fixmeta::BATCH;
+                say(first, &part[0]);
+                let songs: Vec<Song> = part.iter().map(|t| Song { title: t.title.clone(), artist: t.artist.clone(), duration_ms: t.duration_ms }).collect();
+                let answers = fixmeta::lookup_many(&songs, &|| cancel.load(Ordering::Relaxed), &|n| {
+                    let _ = tx.send(Msg::Busy(n));
+                    ctx.request_repaint();
+                });
+                let answers = match answers {
+                    Ok(a) => a,
+                    Err(e) => {
+                        if !cancel.load(Ordering::Relaxed) {
+                            let _ = tx.send(Msg::GaveUp(total - first, e));
+                        }
+                        break;
+                    }
+                };
+                for (i, (t, found)) in part.iter().zip(answers).enumerate() {
+                    if cancel.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    say(first + i, t);
+                    if tx.send(found.map_or(Msg::Unmatched, |f| compare(t, f))).is_err() {
+                        return;
+                    }
+                    ctx.request_repaint();
                 }
-                ctx.request_repaint();
             }
             let _ = tx.send(Msg::Looked);
             ctx.request_repaint();
@@ -278,6 +283,7 @@ impl Fix {
                 Msg::Unchanged => self.unchanged += 1,
                 Msg::Error(e) => self.errors.push(e),
                 Msg::Busy(s) => self.busy = (s > 0).then_some(s),
+                Msg::GaveUp(n, e) => self.errors.push(format!("{n} song{} not looked up. {e}", if n == 1 { "" } else { "s" })),
                 Msg::Looked => {
                     self.busy = None;
                     self.stage = Stage::Review;

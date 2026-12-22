@@ -26,10 +26,15 @@ pub fn normalize(s: &str) -> String {
 
 /// Title without "(Radio Edit)", "[Remastered]", "feat. X" or "- 2011 Remaster".
 pub fn base_title(title: &str) -> String {
+    normalize(&bare_title(title))
+}
+
+/// The same, as written: "Can't Stop (Radio Edit)" -> "Can't Stop".
+pub fn bare_title(title: &str) -> String {
     let a = BRACKETS.replace_all(title, " ");
     let b = FEAT.replace_all(&a, " ");
     let c = VERSION.replace_all(&b, " ");
-    normalize(&c)
+    c.trim().to_string()
 }
 
 /// "Fyex, Hyper Hamster & PET3RPUNX" -> each artist as written ("AC/DC" stays whole).

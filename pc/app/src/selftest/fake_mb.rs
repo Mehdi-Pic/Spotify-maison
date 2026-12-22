@@ -10,6 +10,9 @@ use std::time::Instant;
 
 use serde_json::Value;
 
+/// Searches refused before the first answer.
+const BUSY: usize = 2;
+
 pub struct FakeMb {
     pub base: String,
     /// (when, path) of each request.
@@ -28,6 +31,7 @@ impl FakeMb {
         let stop = Arc::new(AtomicBool::new(false));
         let (l2, s2) = (log.clone(), stop.clone());
         std::thread::spawn(move || {
+            let mut searches = 0;
             while !s2.load(Ordering::Relaxed) {
                 let Ok((mut c, _)) = listener.accept() else {
                     std::thread::sleep(std::time::Duration::from_millis(20));
@@ -47,8 +51,14 @@ impl FakeMb {
                 l2.lock().unwrap().push((Instant::now(), path.clone()));
                 let (status, ctype, body): (&str, &str, Vec<u8>) = if path.starts_with("/ws/2/recording") {
                     let q = path.to_lowercase();
-                    let hit = answers.iter().find(|(w, _)| q.contains(w.as_str())).map(|(_, v)| v.to_string());
-                    ("200 OK", "application/json", hit.unwrap_or_else(|| r#"{"recordings":[]}"#.into()).into_bytes())
+                    let all: Vec<Value> = answers.iter().filter(|(w, _)| q.contains(w.as_str())).flat_map(|(_, v)| v["recordings"].as_array().cloned().unwrap_or_default()).collect();
+                    // Overloaded at first, as the real one often is.
+                    searches += 1;
+                    if searches <= BUSY {
+                        ("503 Service Unavailable", "application/json", br#"{"error": "busy"}"#.to_vec())
+                    } else {
+                        ("200 OK", "application/json", serde_json::json!({"count": all.len(), "recordings": all}).to_string().into_bytes())
+                    }
                 } else if let Some((_, img)) = covers.iter().find(|(id, _)| path == format!("/release/{id}/front-500")) {
                     ("200 OK", "image/jpeg", img.clone())
                 } else {

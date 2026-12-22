@@ -16,7 +16,7 @@ use lofty::tag::{ItemKey, Tag};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::text::{base_title, normalize, split_artists};
+use crate::text::{bare_title, base_title, normalize, split_artists};
 
 /// Sent to MusicBrainz and the Cover Art Archive: the app and its public project page (MusicBrainz
 /// turns away requests without a contact), nothing about who uses it.
@@ -109,6 +109,19 @@ fn same_artist(file_artist: &str, credit: &Value) -> bool {
 /// Release groups that are not the song's own record.
 const NOT_ORIGINAL: [&str; 9] = ["Compilation", "Live", "DJ-mix", "Mixtape/Street", "Remix", "Demo", "Interview", "Audiobook", "Spokenword"];
 
+/// Words that make another recording of a song; the file's title must have them too.
+const OTHER_VERSION: [&str; 9] = ["instrumental", "karaoke", "acappella", "cappella", "sped", "slowed", "live", "remix", "dub"];
+
+fn other_version(file_title: &str, found: &str) -> bool {
+    let (file, found) = (normalize(file_title), normalize(found));
+    OTHER_VERSION.iter().any(|w| found.split(' ').any(|x| x == *w) && !file.split(' ').any(|x| x == *w))
+}
+
+/// One of the song's artists is credited.
+fn credits_any(file_artist: &str, credit: &Value) -> bool {
+    split_artists(file_artist).iter().any(|a| same_artist(a, credit))
+}
+
 fn year_of(date: &str) -> Option<u16> {
     date.get(..4).and_then(|y| y.parse().ok()).filter(|y| *y > 1000)
 }
@@ -130,6 +143,8 @@ pub fn choose(title: &str, artist: &str, duration_ms: i64, answer: &Value) -> Op
         if (len - duration_ms).abs() > MAX_LENGTH_GAP_MS
             || !same_title(rec["title"].as_str().unwrap_or(""), title)
             || !same_artist(artist, &rec["artist-credit"])
+            || other_version(title, rec["title"].as_str().unwrap_or(""))
+            || other_version(title, rec["disambiguation"].as_str().unwrap_or(""))
         {
             continue;
         }
@@ -149,8 +164,17 @@ pub fn choose(title: &str, artist: &str, duration_ms: i64, answer: &Value) -> Op
                 continue;
             }
             let (Some(id), Some(album)) = (rel["id"].as_str(), rel["title"].as_str()) else { continue };
+            if other_version(title, album) && !same_title(album, title) {
+                continue;
+            }
             let gid = group["id"].as_str().unwrap_or("").to_string();
             let date = rel["date"].as_str().unwrap_or("").to_string();
+            // Someone else's record (a film's soundtrack, a set of hits) is the song's own only
+            // when the song came out on it.
+            let own = rel["artist-credit"].is_null() || credits_any(artist, &rel["artist-credit"]);
+            if !own && (year_of(&date).is_none() || year_of(&date) != year_of(rec["first-release-date"].as_str().unwrap_or(""))) {
+                continue;
+            }
             if let Some(y) = year_of(&date) {
                 let e = group_years.entry(gid.clone()).or_insert(y);
                 *e = (*e).min(y);
@@ -160,14 +184,25 @@ pub fn choose(title: &str, artist: &str, duration_ms: i64, answer: &Value) -> Op
                 .and_then(|m| m.first())
                 .and_then(|m| m["track"].as_array().and_then(|t| t.first()).and_then(|t| t["number"].as_str()).and_then(|n| n.parse().ok()));
             cands.push(Cand {
-                rank,
+                // The artist's own records first, whatever their kind.
+                rank: if own { rank } else { rank + 3 },
                 date: if date.is_empty() { "9999".into() } else { date },
                 found: Found { album: album.trim().to_string(), year: None, track_no, release: id.into(), group: gid },
             });
         }
     }
     cands.sort_by(|a, b| (a.rank, &a.date).cmp(&(b.rank, &b.date)));
-    let mut best = cands.into_iter().next()?.found;
+    let mut best = cands.first()?.found.clone();
+    // The number most releases of the album give: an LP numbers its tracks "A3" or by side, a
+    // deluxe edition may put the song elsewhere too.
+    let mut votes: std::collections::BTreeMap<u32, usize> = std::collections::BTreeMap::new();
+    for n in cands.iter().filter(|c| c.found.group == best.group).filter_map(|c| c.found.track_no) {
+        *votes.entry(n).or_default() += 1;
+    }
+    let most = votes.values().max().copied().unwrap_or(0);
+    if best.track_no.is_none_or(|n| votes[&n] < most) {
+        best.track_no = votes.iter().find(|(_, v)| **v == most).map(|(n, _)| *n);
+    }
     best.year = group_years.get(&best.group).copied();
     Some(best)
 }
@@ -190,25 +225,102 @@ fn quoted(s: &str) -> String {
     format!("\"{}\"", s.replace(['"', '\\'], " ").trim())
 }
 
-/// Asks MusicBrainz about one song (one request, at most one per second over the whole app).
-pub fn lookup(title: &str, artist: &str, duration_ms: i64) -> Result<Option<Found>, String> {
-    let first = split_artists(artist).into_iter().next().unwrap_or_default();
-    let clean_title = crate::text::base_title(title);
-    if clean_title.is_empty() || first.trim().is_empty() || first == "Unknown artist" {
-        return Ok(None);
+/// A song to look up.
+#[derive(Debug, Clone)]
+pub struct Song {
+    pub title: String,
+    pub artist: String,
+    pub duration_ms: i64,
+}
+
+/// Songs asked about in one request. MusicBrainz is often overloaded and then turns away most
+/// requests, whoever asks: the fewer, the better for everyone.
+pub const BATCH: usize = 10;
+/// The most recordings MusicBrainz gives at once.
+const LIMIT: usize = 100;
+/// "Busy" answers in a row before giving up (about two and a half minutes).
+const MAX_BUSY: u32 = 40;
+/// Failed connections in a row before giving up.
+const MAX_DOWN: u32 = 5;
+
+/// How long to wait after the `n`th refusal in a row. MusicBrainz says "Retry-After: 1".
+fn pause(n: u32) -> Duration {
+    Duration::from_millis((1_000 + 500 * n as u64).min(4_000))
+}
+
+/// What to ask about one song, or None when it cannot be searched. The length is part of the
+/// question: a hit has hundreds of recordings, and only the ones this long can match.
+fn clause(s: &Song) -> Option<String> {
+    let first = split_artists(&s.artist).into_iter().next().unwrap_or_default();
+    // As written: MusicBrainz reads "can't" as one word, and would not find "can t".
+    let title = bare_title(&s.title);
+    if base_title(&title).is_empty() || first.trim().is_empty() || first == "Unknown artist" {
+        return None;
     }
-    let query = format!("recording:{} AND artist:{}", quoted(&clean_title), quoted(&first));
-    let url = format!("{}/ws/2/recording/?fmt=json&limit=25&query={}", mb_base(), crate::net::enc(&query));
-    wait_turn();
-    let (status, body) = crate::net::get(&url, &[("User-Agent", USER_AGENT), ("Accept", "application/json")])?;
-    if status == 503 {
-        return Err("MusicBrainz is busy: try again in a minute".into());
+    let (from, to) = ((s.duration_ms - MAX_LENGTH_GAP_MS).max(0), s.duration_ms + MAX_LENGTH_GAP_MS);
+    Some(format!("(recording:{} AND artist:{} AND dur:[{from} TO {to}])", quoted(&title), quoted(&first)))
+}
+
+/// Asks MusicBrainz about a few songs (one request per [`BATCH`], at most one per second over the
+/// whole app). When it is overloaded, asks again until it answers; `waiting` gets the number of
+/// refusals so far. An answer per song, or an error once it gave up (or `stop` said so).
+pub fn lookup_many(songs: &[Song], stop: &dyn Fn() -> bool, waiting: &dyn Fn(u32)) -> Result<Vec<Option<Found>>, String> {
+    if songs.len() > BATCH {
+        let mut all = Vec::new();
+        for part in songs.chunks(BATCH) {
+            all.extend(lookup_many(part, stop, waiting)?);
+        }
+        return Ok(all);
     }
-    if status != 200 {
-        return Err(format!("MusicBrainz answered {status}"));
+    let clauses: Vec<String> = songs.iter().filter_map(clause).collect();
+    if clauses.is_empty() {
+        return Ok(vec![None; songs.len()]);
     }
-    let v: Value = serde_json::from_str(&body).map_err(|_| "MusicBrainz gave an unreadable answer".to_string())?;
-    Ok(choose(title, artist, duration_ms, &v))
+    let answer = search(&clauses.join(" OR "), stop, waiting)?;
+    let got = answer["recordings"].as_array().map_or(0, Vec::len);
+    // Too many answers for one request: some songs may be missing from it.
+    if songs.len() > 1 && answer["count"].as_u64().unwrap_or(0) > got as u64 {
+        let (a, b) = songs.split_at(songs.len() / 2);
+        let mut all = lookup_many(a, stop, waiting)?;
+        all.extend(lookup_many(b, stop, waiting)?);
+        return Ok(all);
+    }
+    Ok(songs.iter().map(|s| choose(&s.title, &s.artist, s.duration_ms, &answer)).collect())
+}
+
+fn search(query: &str, stop: &dyn Fn() -> bool, waiting: &dyn Fn(u32)) -> Result<Value, String> {
+    let url = format!("{}/ws/2/recording/?fmt=json&limit={LIMIT}&query={}", mb_base(), crate::net::enc(query));
+    let (mut busy, mut down) = (0, 0);
+    loop {
+        if stop() {
+            return Err("stopped".into());
+        }
+        wait_turn();
+        match crate::net::get(&url, &[("User-Agent", USER_AGENT), ("Accept", "application/json")]) {
+            Ok((200, body)) => {
+                waiting(0);
+                return serde_json::from_str(&body).map_err(|_| "MusicBrainz gave an unreadable answer".to_string());
+            }
+            Ok((429 | 500..=599, _)) => {
+                (busy, down) = (busy + 1, 0);
+                if busy >= MAX_BUSY {
+                    return Err("MusicBrainz is overloaded right now: try again later".into());
+                }
+            }
+            Ok((status, _)) => return Err(format!("MusicBrainz answered {status}")),
+            Err(e) => {
+                (busy, down) = (busy + 1, down + 1);
+                if down >= MAX_DOWN {
+                    return Err(format!("MusicBrainz cannot be reached: {e}"));
+                }
+            }
+        }
+        waiting(busy);
+        let until = Instant::now() + pause(busy);
+        while Instant::now() < until && !stop() {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
 }
 
 /// The front cover of the release (else of its release group), as JPEG or PNG bytes.
@@ -219,7 +331,13 @@ pub fn cover(found: &Found) -> Option<Vec<u8>> {
         urls.push(format!("{base}/release-group/{}/front-500", found.group));
     }
     for url in urls {
-        if let Ok(bytes) = crate::net::get_bytes(&url, USER_AGENT)
+        let mut got = crate::net::get_bytes(&url, USER_AGENT);
+        // Once more, unless it says there is no cover.
+        if got.as_ref().is_err_and(|e| !e.ends_with("404")) {
+            std::thread::sleep(Duration::from_secs(1));
+            got = crate::net::get_bytes(&url, USER_AGENT);
+        }
+        if let Ok(bytes) = got
             && matches!(image::guess_format(&bytes), Ok(image::ImageFormat::Jpeg | image::ImageFormat::Png))
         {
             return Some(bytes);

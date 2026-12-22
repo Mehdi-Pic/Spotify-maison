@@ -198,7 +198,7 @@ fn musicbrainz_gets_at_most_one_request_a_second() {
 #[test]
 #[ignore]
 fn live_fixmeta_finds_a_known_album() {
-    let f = lookup("Roxanne", "The Police", 192_000).unwrap().expect("found");
+    let f = lookup_many(&[song("Roxanne", "The Police", 192_000)], &|| false, &|n| println!("refused {n}")).unwrap().remove(0).expect("found");
     println!("{f:?}");
     assert_eq!(("Outlandos d'Amour", Some(1978)), (f.album.as_str(), f.year));
     let c = cover(&f).expect("a cover");
@@ -206,14 +206,89 @@ fn live_fixmeta_finds_a_known_album() {
     assert!(image::load_from_memory(&c).is_ok());
 }
 
-/// Opt-in: saves MusicBrainz's raw answer for one song to the file in MEDIADROP_MB_DUMP.
+fn song(title: &str, artist: &str, duration_ms: i64) -> Song {
+    Song { title: title.into(), artist: artist.into(), duration_ms }
+}
+
+#[test]
+fn the_question_holds_the_title_the_first_artist_and_the_length() {
+    assert_eq!(
+        Some("(recording:\"Roxanne\" AND artist:\"The Police\" AND dur:[189000 TO 195000])".to_string()),
+        clause(&song("Roxanne (Official Video)", "The Police, Sting", 192_000))
+    );
+    assert!(clause(&song("Can't Stop (Radio Edit)", "Red Hot Chili Peppers", 269_000)).unwrap().contains("\"Can't Stop\""));
+    assert_eq!(None, clause(&song("Roxanne", "Unknown artist", 192_000)));
+}
+
+#[test]
+fn an_lp_side_takes_its_number_from_the_next_release() {
+    let answer = json!({"recordings": [rec("Roxanne", "The Police", 192_000, json!([
+        rel("lp", "Outlandos d'Amour", "1978", "Album", &[], "A3"),
+        rel("cd", "Outlandos d'Amour", "1984", "Album", &[], "3"),
+    ]))]});
+    let f = choose("Roxanne", "The Police", 192_000, &answer).unwrap();
+    assert_eq!(("lp", Some(1978), Some(3)), (f.release.as_str(), f.year, f.track_no));
+    // Numbered by side on the first one: what most releases say.
+    let answer = json!({"recordings": [rec("Enjoy the Silence", "Depeche Mode", 255_000, json!([
+        rel("lp", "Violator", "1990-03-19", "Album", &[], "1"),
+        rel("cd", "Violator", "1990-03-20", "Album", &[], "6"),
+        rel("cd2", "Violator", "2006", "Album", &[], "6"),
+    ]))]});
+    assert_eq!(Some(6), choose("Enjoy the Silence", "Depeche Mode", 255_000, &answer).unwrap().track_no);
+}
+
+#[test]
+fn someone_elses_record_only_when_the_song_came_out_on_it() {
+    let on = |first: &str, credit: &str| {
+        let mut r = rel("ost", "Deadpool", "2016-04-15", "Album", &["Soundtrack"], "23");
+        r["artist-credit"] = json!([{"name": credit}]);
+        let mut rec = rec("Careless Whisper", "George Michael", 300_000, json!([r]));
+        rec["first-release-date"] = json!(first);
+        choose("Careless Whisper", "George Michael", 300_000, &json!({"recordings": [rec]}))
+    };
+    // The artist's own album first, even out later.
+    let mut game = rel("game", "Need for Speed", "2011-11-15", "Album", &[], "1");
+    game["artist-credit"] = json!([{"name": "Various Artists"}]);
+    let mut r = rec("Lonely Boy", "The Black Keys", 195_000, json!([game, rel("own", "El Camino", "2011-12-06", "Album", &[], "1")]));
+    r["first-release-date"] = json!("2011-10-26");
+    assert_eq!("El Camino", choose("Lonely Boy", "The Black Keys", 195_000, &json!({"recordings": [r]})).unwrap().album);
+    assert!(on("1984-07-24", "Junkie XL").is_none());
+    assert!(on("2016-04-15", "Junkie XL").is_some());
+    assert!(on("1984-07-24", "George Michael").is_some());
+}
+
+#[test]
+fn another_version_of_the_song_is_not_a_match() {
+    let answer = |rec_title: &str, album: &str| json!({"recordings": [rec(rec_title, "Dr. Dre", 162_000, json!([rel("a", album, "1999", "Album", &[], "11")]))]});
+    assert!(choose("The Next Episode", "Dr. Dre", 162_000, &answer("The Next Episode", "2001")).is_some());
+    assert!(choose("The Next Episode", "Dr. Dre", 162_000, &answer("The Next Episode", "2001 Instrumental")).is_none());
+    assert!(choose("The Next Episode", "Dr. Dre", 162_000, &answer("The Next Episode (instrumental)", "2001")).is_none());
+    assert!(choose("The Next Episode (Instrumental)", "Dr. Dre", 162_000, &answer("The Next Episode (instrumental)", "2001")).is_some());
+}
+
+/// Opt-in, READ-ONLY: what "Fix metadata" would propose for the library cached in the folder
+/// MEDIADROP_FIX_DATA (a copy of the app's data). Writes the table to MEDIADROP_FIX_OUT, no file
+/// of the library and no cover is touched.
 #[test]
 #[ignore]
-fn live_fixmeta_dump() {
-    let query = format!("recording:{} AND artist:{}", quoted("roxanne"), quoted("The Police"));
-    let url = format!("{}/ws/2/recording/?fmt=json&limit=25&query={}", mb_base(), crate::net::enc(&query));
-    wait_turn();
-    let (status, body) = crate::net::get(&url, &[("User-Agent", USER_AGENT), ("Accept", "application/json")]).unwrap();
-    println!("status {status}");
-    std::fs::write(std::env::var("MEDIADROP_MB_DUMP").unwrap(), body).unwrap();
+fn live_fixmeta_library_dry_run() {
+    let data = PathBuf::from(std::env::var("MEDIADROP_FIX_DATA").unwrap());
+    let lib = crate::scanner::load_cache(&data.join("library.json")).unwrap();
+    let mut tracks: Vec<_> = lib.tracks.values().collect();
+    tracks.sort_by(|a, b| a.path.cmp(&b.path));
+    let mut out = String::new();
+    let refused = std::cell::Cell::new(0);
+    for part in tracks.chunks(BATCH) {
+        let songs: Vec<Song> = part.iter().map(|t| song(&t.title, &t.artist, t.duration_ms)).collect();
+        let found = lookup_many(&songs, &|| false, &|n| refused.set(refused.get() + u32::from(n > 0)));
+        for (i, t) in part.iter().enumerate() {
+            let f = match &found {
+                Ok(f) => f[i].as_ref().map_or("-".to_string(), |f| format!("{}\t{:?}\t{:?}", f.album, f.year, f.track_no)),
+                Err(e) => format!("ERROR {e}"),
+            };
+            out += &format!("{}\t{}\t{}\t[{}]\t{f}\n", t.artist, t.title, t.duration_ms / 1000, t.album);
+        }
+        std::fs::write(std::env::var("MEDIADROP_FIX_OUT").unwrap(), &out).unwrap();
+    }
+    println!("{} songs, {} refusals", tracks.len(), refused.get());
 }
