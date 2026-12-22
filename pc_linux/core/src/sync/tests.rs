@@ -1,0 +1,459 @@
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+use std::time::Duration;
+
+use serde_json::Value;
+
+use super::fake_phone::FakePhone;
+use super::*;
+use crate::model::Library;
+use crate::playlists::UserPlaylists;
+use crate::prefs::Prefs;
+use crate::stats::Stats;
+
+fn temp(name: &str) -> crate::storage::TempDir {
+    crate::storage::TempDir::new(&format!("sync-{name}"))
+}
+
+fn put(root: &Path, rel: &str, len: usize, seed: u8) {
+    let p = root.join(rel);
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    std::fs::write(p, (0..len).map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed)).collect::<Vec<_>>()).unwrap();
+}
+
+/// The PC side: its music folder, data and a recycle bin that keeps what it gets.
+struct Pc {
+    root: PathBuf,
+    work: PathBuf,
+    bin: PathBuf,
+    prefs: Prefs,
+    users: UserPlaylists,
+    stats: Stats,
+    log: Vec<String>,
+}
+
+impl Pc {
+    fn new(dir: &Path) -> Pc {
+        let root = dir.join("Music");
+        std::fs::create_dir_all(&root).unwrap();
+        Pc { root, work: dir.join("work"), bin: dir.join("bin"), prefs: Prefs::default(), users: UserPlaylists::in_memory(), stats: Stats::in_memory(), log: vec![] }
+    }
+
+    fn export(&self) -> Value {
+        crate::backup::export(&self.prefs, &Library::default(), &self.users, &self.stats)
+    }
+
+    fn sync(&mut self, phone: &FakePhone) -> (Plan, Report) {
+        let client = Client::new(phone.addr, &phone.code);
+        client.hello().unwrap();
+        let list = parse_files(&client.files().unwrap());
+        let p = plan(&local_files(&self.root), &list, &[]);
+        let r = run(&client, &self.root.clone(), &self.work.clone(), &p, self, &AtomicBool::new(false));
+        (p, r)
+    }
+}
+
+impl Hooks for Pc {
+    fn progress(&mut self, text: &str, _: u64, _: u64) {
+        self.log.push(text.to_string());
+    }
+
+    fn trash(&mut self, path: &Path) -> Result<(), String> {
+        std::fs::create_dir_all(&self.bin).map_err(|e| e.to_string())?;
+        std::fs::rename(path, self.bin.join(path.file_name().unwrap())).map_err(|e| e.to_string())
+    }
+
+    fn merge_state(&mut self, phone: &Value) -> Result<(Added, Value), String> {
+        merge_into(phone, &mut self.prefs, &Library::default(), &mut self.users, &mut self.stats)
+    }
+}
+
+fn names(root: &Path) -> Vec<String> {
+    local_files(root).into_iter().map(|f| format!("{} {}", f.path, f.size)).collect()
+}
+
+#[test]
+fn the_phone_is_found_by_udp_on_loopback() {
+    let dir = temp("discover");
+    let phone = FakePhone::start(&dir, "123456", 0).unwrap();
+    let found = discover(&[phone.discovery], Duration::from_millis(800));
+    assert_eq!(vec![Phone { addr: phone.addr, name: "Fake Phone".into() }], found);
+    // Anything else gets no answer.
+    assert_eq!(None, parse_reply("HELLO 1 x", phone.addr.ip()));
+    assert_eq!(Some(SocketAddr::new("192.168.1.20".parse().unwrap(), PORT)), parse_address(" 192.168.1.20 "));
+    assert_eq!(Some("10.0.0.2:5000".parse().unwrap()), parse_address("10.0.0.2:5000"));
+    assert_eq!(None, parse_address("phone"));
+}
+
+#[test]
+fn a_wrong_code_is_refused_with_403() {
+    let dir = temp("code");
+    let phone = FakePhone::start(&dir, "123456", 0).unwrap();
+    put(&phone.root(), "a.mp3", 100, 1);
+    let bad = Client::new(phone.addr, "654321");
+    assert_eq!(Err(SyncError::WrongCode), bad.hello().map(|_| ()));
+    assert_eq!(Err(SyncError::WrongCode), bad.files().map(|_| ()));
+    assert!(phone.data.lock().unwrap().log.iter().any(|l| l.contains("wrong code")));
+    let good = Client::new(phone.addr, " 123456 ");
+    assert_eq!("MediaDrop Music", good.hello().unwrap()["app"]);
+    // Nobody listening.
+    let gone = Client::new("127.0.0.1:9".parse().unwrap(), "123456");
+    assert!(matches!(gone.hello(), Err(SyncError::Unreachable(_))));
+}
+
+#[test]
+fn files_go_both_ways_and_paths_on_both_sides_are_left_alone() {
+    let dir = temp("files");
+    let phone = FakePhone::start(&dir.join("phone"), "111111", 0).unwrap();
+    let mut pc = Pc::new(&dir.join("pc"));
+    put(&pc.root, "Rock/Only PC & Co + 1.mp3", 70_000, 1);
+    put(&pc.root, "Both.mp3", 500, 2);
+    put(&pc.root, "notes.txt", 10, 0);
+    put(&pc.root, ".hidden/skip.mp3", 10, 0);
+    put(&phone.root(), "Phone downloads/Été — only phone.m4a", 150_000, 3);
+    // Same path (another case), another size: left alone.
+    put(&phone.root(), "both.MP3", 400, 4);
+
+    let (p, r) = pc.sync(&phone);
+    assert_eq!(vec!["Rock/Only PC & Co + 1.mp3"], p.send.iter().map(|f| f.path.as_str()).collect::<Vec<_>>());
+    assert_eq!(vec!["Phone downloads/Été — only phone.m4a"], p.fetch.iter().map(|f| f.path.as_str()).collect::<Vec<_>>());
+    assert_eq!(1, p.same);
+    assert_eq!(None, r.error);
+    assert!(r.failed.is_empty(), "{:?}", r.failed);
+    assert_eq!(names(&pc.root), names(&phone.root()).into_iter().map(|n| n.replace("both.MP3 400", "Both.mp3 500")).collect::<Vec<_>>());
+    assert_eq!(
+        std::fs::read(pc.root.join("Rock/Only PC & Co + 1.mp3")).unwrap(),
+        std::fs::read(phone.root().join("Rock/Only PC & Co + 1.mp3")).unwrap()
+    );
+    assert_eq!(
+        std::fs::read(pc.root.join("Phone downloads/Été — only phone.m4a")).unwrap(),
+        std::fs::read(phone.root().join("Phone downloads/Été — only phone.m4a")).unwrap()
+    );
+    assert_eq!(1, phone.data.lock().unwrap().rescans);
+    assert!(!pc.work.exists(), "the work folder is removed");
+
+    // Sending again what the phone has at that size: the phone skips it (and keeps one copy).
+    let client = Client::new(phone.addr, &phone.code);
+    let local = pc.root.join("Rock/Only PC & Co + 1.mp3");
+    assert_eq!(Ok(Sent::Skipped), client.send("Rock/Only PC & Co + 1.mp3", &local, &AtomicBool::new(false), &mut |_| {}));
+    // Another size at a taken path: saved under a free name, like Downloader.save.
+    assert_eq!(Ok(Sent::Saved("both (2).MP3".into())), client.send("both.MP3", &pc.root.join("Both.mp3"), &AtomicBool::new(false), &mut |_| {}));
+    // Outside the music folder, or not a song: refused.
+    assert!(matches!(client.send("../evil.mp3", &local, &AtomicBool::new(false), &mut |_| {}), Err(SyncError::Refused(400, _))));
+    assert!(matches!(client.send("a.exe", &local, &AtomicBool::new(false), &mut |_| {}), Err(SyncError::Refused(400, _))));
+    assert!(matches!(client.fetch("nope.mp3", &dir.join("x.part"), &AtomicBool::new(false), &mut |_| {}), Err(SyncError::Refused(404, _))));
+    assert!(!dir.join("x.part").exists());
+}
+
+#[test]
+fn deletions_from_the_phone_go_to_the_recycle_bin_then_are_acknowledged() {
+    let dir = temp("deleted");
+    let phone = FakePhone::start(&dir.join("phone"), "222222", 0).unwrap();
+    let mut pc = Pc::new(&dir.join("pc"));
+    put(&pc.root, "Rock/Gone.mp3", 300, 1);
+    put(&pc.root, "Rock/Kept.mp3", 300, 2);
+    put(&phone.root(), "Rock/Kept.mp3", 300, 2);
+    put(&phone.root(), "Back.mp3", 300, 3);
+    {
+        let d = phone.data.lock().unwrap();
+        d.record_deletion("Rock/Gone.mp3");
+        d.record_deletion("Rock/Gone.mp3");
+        d.record_deletion("Never on PC.mp3");
+        // Deleted, then synced back to the phone: no longer a deletion.
+        d.record_deletion("Back.mp3");
+    }
+
+    let (p, r) = pc.sync(&phone);
+    assert_eq!(vec!["Rock/Gone.mp3"], p.trash);
+    assert_eq!(vec!["Never on PC.mp3", "Back.mp3"], p.ack_only);
+    assert!(p.send.is_empty(), "a song deleted on the phone is not sent back: {:?}", p.send);
+    assert_eq!(vec!["Rock/Gone.mp3"], r.trashed);
+    assert!(!pc.root.join("Rock/Gone.mp3").exists());
+    assert!(pc.bin.join("Gone.mp3").exists(), "in the recycle bin, not deleted");
+    assert!(pc.root.join("Back.mp3").exists(), "fetched");
+    let log = std::fs::read_to_string(phone.data.lock().unwrap().deleted_log()).unwrap();
+    assert_eq!("", log, "every deletion acknowledged");
+
+    let (p2, _) = pc.sync(&phone);
+    assert!(p2.is_empty(), "{p2:?}");
+}
+
+#[test]
+fn a_deletion_that_cannot_be_applied_is_not_acknowledged() {
+    let dir = temp("deleted-fail");
+    let phone = FakePhone::start(&dir.join("phone"), "222222", 0).unwrap();
+    let mut pc = Pc::new(&dir.join("pc"));
+    put(&pc.root, "Locked.mp3", 300, 1);
+    phone.data.lock().unwrap().record_deletion("Locked.mp3");
+    // The bin is a file: moving into it fails.
+    std::fs::write(&pc.bin, b"x").unwrap();
+    let (_, r) = pc.sync(&phone);
+    assert_eq!(1, r.failed.len());
+    assert!(pc.root.join("Locked.mp3").exists());
+    assert_eq!("Locked.mp3\n", std::fs::read_to_string(phone.data.lock().unwrap().deleted_log()).unwrap());
+}
+
+fn seed_state(prefs: &mut Prefs, users: &mut UserPlaylists, stats: &mut Stats, who: &str, t0: i64) {
+    prefs.set_liked(vec![format!("{who} artist|song|200"), "shared|song|180".into()]);
+    prefs.set_hidden(vec![format!("{who} hidden|x|100")]);
+    users.create(&format!("{who} mix"), &[format!("{who} artist|song|200")]);
+    stats.record(&format!("{who} artist|song|200"), 60_000, true, t0, t0 + 60_000);
+    stats.close_open();
+}
+
+#[test]
+fn likes_playlists_and_stats_merge_both_ways_and_a_second_sync_changes_nothing() {
+    let dir = temp("state");
+    let phone = FakePhone::start(&dir.join("phone"), "333333", 0).unwrap();
+    let mut pc = Pc::new(&dir.join("pc"));
+    seed_state(&mut pc.prefs, &mut pc.users, &mut pc.stats, "pc", 1_700_000_000_000);
+    {
+        let mut d = phone.data.lock().unwrap();
+        let d = &mut *d;
+        seed_state(&mut d.prefs, &mut d.users, &mut d.stats, "phone", 1_700_000_500_000);
+    }
+    let before_pc = pc.export();
+
+    let (_, r) = pc.sync(&phone);
+    assert_eq!(None, r.error);
+    assert_eq!(Some(Added { liked: 1, hidden: 1, playlists: 1, listens: 1 }), r.pc_gained);
+    assert_eq!(Some(Added { liked: 1, hidden: 1, playlists: 1, listens: 1 }), r.phone_gained);
+    assert_eq!("1 liked song, 1 hidden song, 1 playlist, 1 listen", r.pc_gained.unwrap().describe());
+    let phone_state = phone.data.lock().unwrap().export();
+    assert_eq!(digest(&pc.export()), digest(&phone_state), "both sides end with the same");
+    assert_eq!(3, pc.prefs.liked.len());
+    assert_eq!(2, pc.users.all.len());
+    assert_eq!(2, pc.stats.history_lines().len());
+    assert_ne!(digest(&before_pc), digest(&pc.export()));
+
+    let (p2, r2) = pc.sync(&phone);
+    assert!(p2.is_empty());
+    assert_eq!(Some(Added::default()), r2.pc_gained);
+    assert_eq!(Some(Added::default()), r2.phone_gained);
+    assert_eq!("nothing new", Added::default().describe());
+    assert_eq!(digest(&phone_state), digest(&phone.data.lock().unwrap().export()));
+    assert_eq!(digest(&phone_state), digest(&pc.export()));
+}
+
+#[test]
+fn a_playlist_changed_on_both_sides_ends_as_the_phone_has_it() {
+    let dir = temp("state-conflict");
+    let phone = FakePhone::start(&dir.join("phone"), "333333", 0).unwrap();
+    let mut pc = Pc::new(&dir.join("pc"));
+    let id = pc.users.create("Road", &["a|a|1".to_string()]);
+    {
+        let mut d = phone.data.lock().unwrap();
+        d.users.merge(&pc.users.all.clone());
+        d.users.add(&id, &["phone|b|2".to_string()]);
+    }
+    pc.users.add(&id, &["pc|c|3".to_string()]);
+    pc.sync(&phone);
+    let road = pc.users.get(&id).unwrap().keys.clone();
+    assert_eq!(vec!["a|a|1", "phone|b|2"], road);
+    assert_eq!(digest(&pc.export()), digest(&phone.data.lock().unwrap().export()));
+}
+
+#[test]
+fn an_older_phone_app_still_syncs_files() {
+    let dir = temp("old-app");
+    let phone = FakePhone::start(&dir.join("phone"), "444444", 0).unwrap();
+    phone.data.lock().unwrap().old_app = true;
+    let mut pc = Pc::new(&dir.join("pc"));
+    put(&phone.root(), "a.mp3", 100, 1);
+    let (_, r) = pc.sync(&phone);
+    assert_eq!(None, r.error);
+    assert_eq!(vec!["a.mp3"], r.fetched);
+    assert_eq!(None, r.pc_gained);
+    assert!(r.state_note.unwrap().contains("too old"));
+}
+
+#[test]
+fn a_connection_lost_mid_transfer_leaves_no_partial_file() {
+    let dir = temp("cut");
+    let phone = FakePhone::start(&dir.join("phone"), "555555", 0).unwrap();
+    let mut pc = Pc::new(&dir.join("pc"));
+    put(&phone.root(), "From phone.mp3", 200_000, 1);
+    put(&pc.root, "From pc.mp3", 200_000, 2);
+    {
+        let mut d = phone.data.lock().unwrap();
+        d.cut_download_after = Some(70_000);
+        d.cut_upload_after = Some(70_000);
+    }
+    let (_, r) = pc.sync(&phone);
+    assert_eq!(2, r.failed.len(), "{r:?}");
+    assert!(r.failed[0].1.contains("Connection lost: stopped after 70000 of 200000 bytes"), "{:?}", r.failed);
+    assert!(r.fetched.is_empty() && r.sent.is_empty());
+    // Nothing half-written anywhere: not in the PC's music, nor in its work folder, nor on the phone.
+    assert_eq!(vec!["From pc.mp3 200000"], names(&pc.root));
+    assert!(!pc.work.exists());
+    assert_eq!(vec!["From phone.mp3 200000"], names(&phone.root()));
+    let cache = phone.data.lock().unwrap().cache_dir.clone();
+    assert_eq!(0, std::fs::read_dir(cache).unwrap().count(), "the phone's temporary upload is removed");
+
+    // The Wi-Fi is back: the next sync finishes the job.
+    {
+        let mut d = phone.data.lock().unwrap();
+        d.cut_download_after = None;
+        d.cut_upload_after = None;
+    }
+    let (_, r) = pc.sync(&phone);
+    assert!(r.failed.is_empty());
+    assert_eq!(names(&pc.root), names(&phone.root()));
+}
+
+#[test]
+fn cancelling_stops_and_leaves_no_partial_file() {
+    let dir = temp("cancel");
+    let phone = FakePhone::start(&dir.join("phone"), "666666", 0).unwrap();
+    let pc = Pc::new(&dir.join("pc"));
+    put(&phone.root(), "Big.mp3", 3_000_000, 1);
+    let client = Client::new(phone.addr, &phone.code);
+    let cancel = AtomicBool::new(false);
+    let tmp = dir.join("big.part");
+    let r = client.fetch("Big.mp3", &tmp, &cancel, &mut |_| cancel.store(true, std::sync::atomic::Ordering::Relaxed));
+    assert_eq!(Err(SyncError::Cancelled), r);
+    assert!(!tmp.exists());
+    assert!(names(&pc.root).is_empty());
+}
+
+#[test]
+fn the_plan_matches_paths_without_case_and_keeps_pc_deletions_off() {
+    let f = |p: &str| FileEntry { path: p.into(), size: 1 };
+    let phone = PhoneList { files: vec![f("Rock/A.mp3"), f("Rock/Deleted here.mp3"), f("New.mp3")], deleted: vec![] };
+    let p = plan(&[f("rock/a.mp3"), f("Only here.mp3")], &phone, &["rock/deleted HERE.mp3".into()]);
+    assert_eq!(1, p.same);
+    assert_eq!(vec![f("Only here.mp3")], p.send);
+    assert_eq!(vec![f("New.mp3")], p.fetch);
+    assert_eq!(vec!["Rock/Deleted here.mp3"], p.kept_off);
+    assert_eq!(2, p.bytes());
+}
+
+#[test]
+fn phone_paths_are_checked_before_use() {
+    let root = Path::new("C:/M");
+    assert_eq!(Ok(Path::new("C:/M").join("Rock").join("a.mp3")), local_path(root, "Rock/a.mp3"));
+    for bad in ["../x.mp3", "/x.mp3", "a//b.mp3", "Rock/../../x.mp3", "C:/x.mp3", "a?.mp3", "dot./x.mp3", ""] {
+        assert!(local_path(root, bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn the_pc_deletion_log_is_kept_until_the_phone_catches_up() {
+    let dir = temp("pc-log");
+    let root = dir.join("Music");
+    record_pc_deletion(&dir, &root, &root.join("Rock").join("a.mp3"));
+    record_pc_deletion(&dir, &root, &root.join("b.mp3"));
+    record_pc_deletion(&dir, &root, Path::new("D:/elsewhere/c.mp3"));
+    assert_eq!(vec!["Rock/a.mp3", "b.mp3"], read_pc_deleted(&dir));
+    prune_pc_deleted(&dir, &PhoneList { files: vec![FileEntry { path: "rock/A.mp3".into(), size: 1 }], deleted: vec![] });
+    assert_eq!(vec!["Rock/a.mp3"], read_pc_deleted(&dir));
+}
+
+#[test]
+fn free_paths_never_overwrite() {
+    let dir = temp("free");
+    std::fs::write(dir.join("a.mp3"), b"1").unwrap();
+    std::fs::write(dir.join("a (2).mp3"), b"1").unwrap();
+    assert_eq!(dir.join("a (3).mp3"), free_path(&dir, "a.mp3"));
+    assert_eq!(dir.join("b.mp3"), free_path(&dir, "b.mp3"));
+}
+
+#[test]
+fn the_code_finds_the_phone_among_several() {
+    let dir = temp("sync-find");
+    let a = FakePhone::start(&dir.join("a"), "111111", 0).unwrap();
+    let b = FakePhone::start(&dir.join("b"), "222222", 0).unwrap();
+    let both = [a.addr, b.addr];
+    let (client, name) = find_by_code(&both, "222222").unwrap();
+    assert_eq!((b.addr, "Fake Phone"), (client.addr, name.as_str()));
+    assert_eq!(a.addr, find_by_code(&both, "111111").unwrap().0.addr);
+    // Every phone refused it: the code is wrong.
+    assert_eq!(Some(SyncError::WrongCode), find_by_code(&both, "333333").err());
+    // Nothing to try, or nothing answering.
+    assert!(matches!(find_by_code(&[], "111111"), Err(SyncError::Unreachable(_))));
+    a.stop();
+    b.stop();
+    assert!(matches!(find_by_code(&both, "111111"), Err(SyncError::Unreachable(_) | SyncError::Broken(_))));
+}
+
+#[test]
+fn discovery_on_the_home_network_reaches_a_given_address() {
+    let dir = temp("sync-discover-lan");
+    let phone = FakePhone::start(&dir, "123456", 0).unwrap();
+    // The fake phone answers on 127.0.0.1: given as the address used last time.
+    let found = discover_lan(&[phone.discovery], Duration::from_millis(800));
+    assert!(found.iter().any(|p| p.addr == phone.addr), "{found:?}");
+    phone.stop();
+}
+
+#[test]
+fn pairing_then_a_sync_asked_for_by_the_phone() {
+    use super::pair;
+    let dir = temp("sync-pair");
+    let phone = FakePhone::start(&dir, "123456", 0).unwrap();
+    let by_code = Client::new(phone.addr, "123456");
+    // Not paired: the button does nothing.
+    assert!(!phone.request_sync());
+    // Pairing needs the code.
+    let (token, pc_id) = pair::new_secrets(None);
+    assert_eq!(Err(SyncError::WrongCode), Client::new(phone.addr, "000000").pair(&token, &pc_id, "MY-PC").map(|_| ()));
+    let answer = by_code.pair(&token, &pc_id, "MY-PC").unwrap().unwrap();
+    assert_eq!("fakephone-1", answer["phone_id"]);
+    let pairing = pair::Pairing { token: token.clone(), pc_id: pc_id.clone(), pc_name: "MY-PC".into(), phone_id: "fakephone-1".into(), phone_name: "Fake Phone".into(), phone_addr: phone.addr.to_string() };
+
+    // The PC's poll gets no answer until the button is pressed, and none for another PC id.
+    let poll = |id: &str| ask_lan(&format!("{} {id}", pair::POLL), &[phone.discovery], Duration::from_millis(400));
+    assert!(poll(&pc_id).iter().all(|(t, _)| !t.starts_with(pair::REQUEST)));
+    assert!(phone.request_sync());
+    assert!(poll("another-pc").iter().all(|(t, _)| !t.starts_with(pair::REQUEST)));
+    let answers = poll(&pc_id);
+    let (line, from) = answers.iter().find(|(t, _)| t.starts_with(pair::REQUEST)).unwrap().clone();
+    let req = pair::parse_request(&line).unwrap();
+    let mut seen = pair::Replays::default();
+    assert_eq!(Ok(()), pair::verify(&req, &pairing, pair::now_ms(), &mut seen));
+    // The same answer again starts nothing.
+    assert_eq!(Err(pair::Refused::Replayed), pair::verify(&req, &pairing, pair::now_ms(), &mut seen));
+
+    // The PC syncs without the code, proving the pairing for that request.
+    let addr = SocketAddr::new(from.ip(), req.port);
+    assert_eq!(phone.addr, addr);
+    let paired = Client::paired(addr, pair::auth_value(&token, &req.nonce).unwrap());
+    assert_eq!("Fake Phone", paired.hello().unwrap()["device"]);
+    assert!(phone.data.lock().unwrap().request.is_none(), "answered: no more answers to polls");
+    // Another nonce, or another token, is refused.
+    assert_eq!(Err(SyncError::WrongCode), Client::paired(addr, pair::auth_value(&token, &pair::random_hex(16)).unwrap()).hello().map(|_| ()));
+    assert_eq!(Err(SyncError::WrongCode), Client::paired(addr, pair::auth_value(&pair::random_hex(32), &req.nonce).unwrap()).hello().map(|_| ()));
+    // Pairing again needs the code: the token alone cannot change it.
+    assert_eq!(Err(SyncError::WrongCode), paired.pair(&pair::random_hex(32), "x", "y").map(|_| ()));
+    // The summary reaches the phone's log.
+    paired.done("Sync done: test.").unwrap();
+    assert!(phone.data.lock().unwrap().log.iter().any(|l| l == "Sync done: test."));
+    phone.stop();
+}
+
+#[test]
+fn a_sync_from_the_phone_leaves_many_deletions_for_the_pc() {
+    let dir = temp("unattended-trash");
+    let phone = FakePhone::start(&dir.join("phone"), "123456", 0).unwrap();
+    let mut pc = Pc::new(&dir.join("pc"));
+    let n = pair::MAX_UNATTENDED_TRASH + 1;
+    for i in 0..n {
+        put(&pc.root, &format!("Rock/{i}.mp3"), 100, i as u8);
+        phone.data.lock().unwrap().record_deletion(&format!("Rock/{i}.mp3"));
+    }
+    put(&phone.root(), "New/from phone.mp3", 300, 7);
+    let client = Client::new(phone.addr, "123456");
+    let list = parse_files(&client.files().unwrap());
+    let p = pair::unattended(plan(&local_files(&pc.root), &list, &[]));
+    assert!(p.trash.is_empty() && p.held_back.len() == n);
+    let r = run(&client, &pc.root.clone(), &pc.work.clone(), &p, &mut pc, &AtomicBool::new(false));
+    assert!(r.error.is_none() && r.trashed.is_empty() && r.fetched == vec!["New/from phone.mp3".to_string()], "{r:?}");
+    // Nothing went to the recycle bin; the phone still lists the deletions for a sync from the PC.
+    assert_eq!(n, local_files(&pc.root).iter().filter(|f| f.path.starts_with("Rock/")).count());
+    assert_eq!(n, parse_files(&client.files().unwrap()).deleted.len());
+    // Both sides say so.
+    assert_eq!(n, r.held_back.len());
+    assert!(r.summary().contains(&format!("{n} songs deleted on the phone not moved to the recycle bin")), "{}", r.summary());
+    assert!(phone.data.lock().unwrap().log.iter().any(|l| l.contains("not moved to the recycle bin")));
+    phone.stop();
+}
